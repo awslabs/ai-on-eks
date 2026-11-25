@@ -162,6 +162,9 @@ With `PERSISTENT_2` and EFA, the storage per OSS depends on the throughput tier 
 [file system documentation](https://docs.aws.amazon.com/fsx/latest/LustreGuide/using-fsx-lustre.html)). Capacity
 therefore affects both cost and how many OSS your data and throughput are spread across.
 
+A runnable reference that implements this pattern (node pools and a helper script) is in the
+[`infra/fsx-lustre-efa`](https://github.com/awslabs/ai-on-eks/tree/main/infra/fsx-lustre-efa) blueprint.
+
 ## Prepare the nodes
 
 Before a pod can mount the file system over EFA, the node needs the Lustre client installed and configured for EFA.
