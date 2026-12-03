@@ -23,13 +23,32 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 NS = os.environ.get("SANDBOX_NAMESPACE", "agent-sandboxes")
-SANDBOX_TEMPLATE_CODE = os.environ.get("SANDBOX_TEMPLATE_CODE", "sandbox-code-exec-__TIER__")
-SANDBOX_TEMPLATE_JUPYTER = os.environ.get("SANDBOX_TEMPLATE_JUPYTER", "sandbox-jupyter-__TIER__")
+
+# Warm pools the tools check out from (manifests/sandbox-warm-pools.yaml).
+# Both pools reference the base blueprint's shared sandbox-python template.
+SANDBOX_POOL_CODE = os.environ.get("SANDBOX_POOL_CODE", "sandbox-code-exec-__TIER__-pool")
+SANDBOX_POOL_DATA_ANALYSIS = os.environ.get(
+    "SANDBOX_POOL_DATA_ANALYSIS", "sandbox-data-analysis-__TIER__-pool"
+)
+
+# Container name in the shared sandbox-python template.
+SANDBOX_CONTAINER = "python-runtime"
+
+# Libraries the data-analysis tool installs on first use in each sandbox.
+DATA_ANALYSIS_PACKAGES = ["numpy", "pandas", "matplotlib"]
 
 # Reuse a data-analysis sandbox pod per session to avoid repeated cold starts.
 # Note: this reuses the pod, not interpreter state — each call runs a fresh
 # `python` process, so variables/imports do not carry over between calls.
 _data_analysis_sessions: dict[str, str] = {}  # session_id -> pod_name
+
+# Pods where the data-analysis libraries are known to be installed.
+_data_analysis_ready: set[str] = set()
+
+
+def _pool_name(pool_template: str) -> str:
+    """Fill the compute tier (runc | gvisor) into a warm-pool name."""
+    return pool_template.replace("__TIER__", os.environ.get("SANDBOX_TIER", "runc"))
 
 
 def _kubectl(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
@@ -103,7 +122,8 @@ CODE_EXEC_SCHEMA = {
             "Execute Python or shell code in an isolated sandbox environment. "
             "The sandbox has Python 3.12 with pip available. Code runs in a "
             "secure gVisor-isolated container with restricted network access "
-            "(only PyPI is reachable for package installs). Use this for "
+            "(only package registries such as PyPI are reachable, for package "
+            "installs). Use this for "
             "computations, data processing, file manipulation, or running scripts."
         ),
         "parameters": {
@@ -161,13 +181,13 @@ def execute_code(args: dict[str, Any], session_id: str) -> str:
     # Write code to the sandbox and execute
     if language == "shell":
         exec_cmd = [
-            "-n", NS, pod_name, "-c", "code-runtime", "--",
+            "-n", NS, "exec", pod_name, "-c", SANDBOX_CONTAINER, "--",
             "/bin/sh", "-c", code,
         ]
     else:
         # Write code to a temp file first to handle multi-line scripts
         write_result = _kubectl(
-            "-n", NS, "exec", pod_name, "-c", "code-runtime", "--",
+            "-n", NS, "exec", pod_name, "-c", SANDBOX_CONTAINER, "--",
             "/bin/sh", "-c", f"cat > /tmp/run_code.py << 'AGENT_CODE_EOF'\n{code}\nAGENT_CODE_EOF",
             timeout=10,
         )
@@ -175,7 +195,7 @@ def execute_code(args: dict[str, Any], session_id: str) -> str:
             return f"ERROR: Failed to write code to sandbox: {write_result.stderr}"
 
         exec_cmd = [
-            "-n", NS, "exec", pod_name, "-c", "code-runtime", "--",
+            "-n", NS, "exec", pod_name, "-c", SANDBOX_CONTAINER, "--",
             "python", "/tmp/run_code.py",
         ]
 
@@ -195,10 +215,9 @@ def execute_code(args: dict[str, Any], session_id: str) -> str:
 def _render_code_exec_claim(claim_name: str) -> str:
     """Render a SandboxClaim manifest for a code-execution sandbox.
 
-    v1beta1: claims check out from a SandboxWarmPool (the pool ships
-    alongside the SandboxTemplate in manifests/ as <template>-pool).
+    v1beta1: claims check out from a SandboxWarmPool
+    (manifests/sandbox-warm-pools.yaml).
     """
-    template = SANDBOX_TEMPLATE_CODE.replace('__TIER__', os.environ.get('SANDBOX_TIER', 'runc'))
     return f"""apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxClaim
 metadata:
@@ -209,7 +228,7 @@ metadata:
     agent-sandbox/managed-by: agent-with-tools
 spec:
   warmPoolRef:
-    name: {template}-pool
+    name: {_pool_name(SANDBOX_POOL_CODE)}
 """
 
 
@@ -224,7 +243,9 @@ DATA_ANALYSIS_SCHEMA = {
         "description": (
             "Execute Python code in a data-analysis sandbox with common data "
             "science libraries available (numpy, pandas, matplotlib). Use this "
-            "for data analysis, computation, and plotting. Each call runs "
+            "for data analysis, computation, and plotting. The first call in a "
+            "conversation installs the libraries and can take a minute or two. "
+            "Each call runs "
             "independently — variables and imports do NOT carry over between "
             "calls, so include everything a snippet needs (imports, data setup) "
             "in the same call."
@@ -279,9 +300,15 @@ def execute_data_analysis(args: dict[str, Any], session_id: str) -> str:
 
         _data_analysis_sessions[session_id] = pod_name
 
+    # The shared sandbox-python template ships plain Python, so install the
+    # data science libraries the first time this pod is used.
+    install_error = _ensure_data_analysis_libraries(pod_name)
+    if install_error:
+        return install_error
+
     # Write the snippet to a file and run it with a fresh interpreter.
     write_result = _kubectl(
-        "-n", NS, "exec", pod_name, "-c", "data-analysis-runtime", "--",
+        "-n", NS, "exec", pod_name, "-c", SANDBOX_CONTAINER, "--",
         "/bin/sh", "-c",
         f"cat > /tmp/analysis_cell.py << 'AGENT_ANALYSIS_EOF'\n{code}\nAGENT_ANALYSIS_EOF",
         timeout=10,
@@ -289,9 +316,10 @@ def execute_data_analysis(args: dict[str, Any], session_id: str) -> str:
     if write_result.returncode != 0:
         return f"ERROR: Failed to write code to data-analysis sandbox: {write_result.stderr}"
 
+    # MPLBACKEND=Agg: headless matplotlib (no display in the sandbox).
     result = _kubectl(
-        "-n", NS, "exec", pod_name, "-c", "data-analysis-runtime", "--",
-        "python", "/tmp/analysis_cell.py",
+        "-n", NS, "exec", pod_name, "-c", SANDBOX_CONTAINER, "--",
+        "env", "MPLBACKEND=Agg", "python", "/tmp/analysis_cell.py",
         timeout=60,
     )
 
@@ -306,13 +334,49 @@ def execute_data_analysis(args: dict[str, Any], session_id: str) -> str:
     return "\n".join(output_parts) if output_parts else "(no output)"
 
 
+def _ensure_data_analysis_libraries(pod_name: str) -> str | None:
+    """Install the data-analysis libraries in a sandbox if they're missing.
+
+    Runs once per pod: the result is cached in _data_analysis_ready. pip
+    installs with --user into $HOME=/workspace (an emptyDir), because the
+    root filesystem is read-only. Requires egress to PyPI, which the
+    package-registries allowlist provides.
+
+    Returns an error string on failure, or None on success.
+    """
+    if pod_name in _data_analysis_ready:
+        return None
+
+    imports = ", ".join(DATA_ANALYSIS_PACKAGES)
+    check = _kubectl(
+        "-n", NS, "exec", pod_name, "-c", SANDBOX_CONTAINER, "--",
+        "python", "-c", f"import {imports}",
+        timeout=30,
+    )
+    if check.returncode != 0:
+        logger.info("Installing data-analysis libraries in %s: %s", pod_name, imports)
+        install = _kubectl(
+            "-n", NS, "exec", pod_name, "-c", SANDBOX_CONTAINER, "--",
+            "python", "-m", "pip", "install", "--no-cache-dir",
+            "--disable-pip-version-check", "--user", *DATA_ANALYSIS_PACKAGES,
+            timeout=300,
+        )
+        if install.returncode != 0:
+            return (
+                f"ERROR: Failed to install data-analysis libraries ({imports}): "
+                f"{install.stderr.strip()[-2000:]}"
+            )
+
+    _data_analysis_ready.add(pod_name)
+    return None
+
+
 def _render_data_analysis_claim(claim_name: str) -> str:
     """Render a SandboxClaim manifest for a data-analysis sandbox.
 
-    v1beta1: claims check out from a SandboxWarmPool (the pool ships
-    alongside the SandboxTemplate in manifests/ as <template>-pool).
+    v1beta1: claims check out from a SandboxWarmPool
+    (manifests/sandbox-warm-pools.yaml).
     """
-    template = SANDBOX_TEMPLATE_JUPYTER.replace('__TIER__', os.environ.get('SANDBOX_TIER', 'runc'))
     return f"""apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxClaim
 metadata:
@@ -323,7 +387,7 @@ metadata:
     agent-sandbox/managed-by: agent-with-tools
 spec:
   warmPoolRef:
-    name: {template}-pool
+    name: {_pool_name(SANDBOX_POOL_DATA_ANALYSIS)}
 """
 
 

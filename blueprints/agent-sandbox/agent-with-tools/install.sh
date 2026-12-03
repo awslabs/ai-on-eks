@@ -3,7 +3,9 @@
 #
 # Deploys the full "sandbox as a tool" stack:
 #   - Platform prerequisites (namespace, RuntimeClass, gVisor NodePool)
-#   - Sandbox templates (code-exec + jupyter, tier-appropriate)
+#   - Shared Python SandboxTemplate from the base blueprint
+#     (../manifests/sandbox-python-<tier>.yaml) + this blueprint's
+#     per-tool warm pools (code-exec + data-analysis, tier-appropriate)
 #   - Agent orchestrator (unsandboxed, with Bedrock IRSA)
 #   - OpenWebUI (unsandboxed, user-facing chat UI)
 #   - Egress policies (mode-aware: Cilium or ANP)
@@ -24,6 +26,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INFRA_DIR="$(cd "$SCRIPT_DIR/../../../infra/agent-sandbox" && pwd)"
 MANIFEST_DIR="$SCRIPT_DIR/manifests"
+# Shared pieces from the base agent-sandbox blueprint: the plain Python
+# SandboxTemplate and the egress example's opt-in allowlists.
+BASE_MANIFEST_DIR="$(cd "$SCRIPT_DIR/../manifests" && pwd)"
+BASE_ALLOWLIST_DIR="$(cd "$SCRIPT_DIR/../egress/manifests/allowlists" && pwd)"
 AGENT_DIR="$SCRIPT_DIR/agent"
 NS="agent-sandboxes"
 PHASE="${1:-install}"
@@ -177,26 +183,34 @@ EOF
     log "IRSA trust policy updated."
 }
 
+render_warm_pools() {
+    # $1 = tier (runc | gvisor)
+    sed -e "s|__TIER__|$1|g" "$MANIFEST_DIR/sandbox-warm-pools.yaml"
+}
+
 apply_sandbox_templates() {
-    log "Applying sandbox templates (tier: $SANDBOX_TIER)..."
-    kubectl apply -f "$MANIFEST_DIR/sandbox-code-exec-${SANDBOX_TIER}.yaml"
-    kubectl apply -f "$MANIFEST_DIR/sandbox-jupyter-${SANDBOX_TIER}.yaml"
+    log "Applying shared Python SandboxTemplate + tool warm pools (tier: $SANDBOX_TIER)..."
+    kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-${SANDBOX_TIER}.yaml"
+    render_warm_pools "$SANDBOX_TIER" | kubectl apply -f -
 
     # On Standard EKS, also apply runc variants as fallback
     if [ "$COMPUTE_MODE" = "standard" ]; then
-        kubectl apply -f "$MANIFEST_DIR/sandbox-code-exec-runc.yaml"
-        kubectl apply -f "$MANIFEST_DIR/sandbox-jupyter-runc.yaml"
+        kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-runc.yaml"
+        render_warm_pools runc | kubectl apply -f -
     fi
 }
 
 apply_egress_policies() {
     log "Applying egress policies ($COMPUTE_MODE mode)..."
+    # Sandboxes use the base egress example's package-registries allowlist.
+    # The shared sandbox-python template labels its pods
+    # `allowlist: package-registries`, which this policy selects.
     if [ "$COMPUTE_MODE" = "automode" ]; then
         kubectl apply -f "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml"
-        kubectl apply -f "$MANIFEST_DIR/egress/anp-sandbox-allowlist.yaml"
+        kubectl apply -f "$BASE_ALLOWLIST_DIR/anp/package-registries.yaml"
     else
         kubectl apply -f "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml"
-        kubectl apply -f "$MANIFEST_DIR/egress/cilium-sandbox-allowlist.yaml"
+        kubectl apply -f "$BASE_ALLOWLIST_DIR/cilium/package-registries.yaml"
         kubectl apply -f "$MANIFEST_DIR/egress/cilium-openwebui-allowlist.yaml"
     fi
 }
@@ -296,18 +310,19 @@ uninstall() {
     kubectl -n "$NS" delete role agent-orchestrator-role --ignore-not-found
     kubectl -n "$NS" delete rolebinding agent-orchestrator-binding --ignore-not-found
 
-    # Remove sandbox templates
-    kubectl delete -f "$MANIFEST_DIR/sandbox-code-exec-runc.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl delete -f "$MANIFEST_DIR/sandbox-code-exec-gvisor.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl delete -f "$MANIFEST_DIR/sandbox-jupyter-runc.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl delete -f "$MANIFEST_DIR/sandbox-jupyter-gvisor.yaml" --ignore-not-found 2>/dev/null || true
+    # Remove this blueprint's warm pools (both tiers)
+    render_warm_pools runc | kubectl delete -f - --ignore-not-found 2>/dev/null || true
+    render_warm_pools gvisor | kubectl delete -f - --ignore-not-found 2>/dev/null || true
 
-    # Remove egress policies
+    # Remove this blueprint's egress policies
     kubectl delete -f "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl delete -f "$MANIFEST_DIR/egress/cilium-sandbox-allowlist.yaml" --ignore-not-found 2>/dev/null || true
     kubectl delete -f "$MANIFEST_DIR/egress/cilium-openwebui-allowlist.yaml" --ignore-not-found 2>/dev/null || true
     kubectl delete -f "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl delete -f "$MANIFEST_DIR/egress/anp-sandbox-allowlist.yaml" --ignore-not-found 2>/dev/null || true
+
+    # The shared sandbox-python templates and the package-registries
+    # allowlist belong to the base blueprint and may be used by other
+    # workloads, so they are left in place.
+    log "Leaving shared sandbox-python templates and package-registries allowlist in place."
 
     # Remove any lingering sandbox pods created by the agent
     kubectl -n "$NS" delete sandboxclaims -l agent-sandbox/managed-by=agent-with-tools --ignore-not-found 2>/dev/null || true

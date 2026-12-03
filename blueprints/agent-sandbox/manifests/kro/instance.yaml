@@ -3,7 +3,7 @@
 # instance and materializes a ServiceAccount + Sandbox in a single
 # declarative unit.
 #
-# Contrast with sandbox-agent.yaml (the SandboxClaim path), which
+# Contrast with ../agent/ (the SandboxClaim path), which
 # requires three separate resources: SA, agent-script ConfigMap, and
 # the SandboxClaim referencing a SandboxTemplate. The AgentSandbox
 # form collapses the per-deployment glue into this single instance.
@@ -23,7 +23,7 @@
 #                          runtimeClassName and tolerations, which only
 #                          works cleanly for gvisor. Auto Mode users
 #                          should use the SandboxClaim path instead — see
-#                          ../sandbox-agent.yaml).
+#                          ../agent/).
 #   __BEDROCK_ROLE_ARN__: IAM role with bedrock:InvokeModel and IRSA trust
 #                          for system:serviceaccount:agent-sandboxes:composed-sandbox.
 #
@@ -49,7 +49,7 @@ spec:
   # Patched at apply time. The KRO RGD couples runtimeClass into both
   # runtimeClassName and tolerations, which only works cleanly for
   # gvisor. Auto Mode users should use the SandboxClaim path instead
-  # (../sandbox-agent.yaml).
+  # (../agent/).
   runtimeClass: __RUNTIME_CLASS__
   # Patched at apply time. See header comment.
   iamRoleArn: "__BEDROCK_ROLE_ARN__"

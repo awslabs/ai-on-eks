@@ -61,8 +61,10 @@ The agent process and OpenWebUI run as normal unsandboxed pods. The sandboxes ar
 |-----------|------|-------|
 | OpenWebUI | User-facing chat interface | `ghcr.io/open-webui/open-webui:latest` |
 | Agent process | Tool orchestrator — receives chat, calls Bedrock, invokes sandboxes | `python:3.12-slim` (with agent code via ConfigMap) |
-| Code-execution sandbox | Ephemeral Python/shell execution environment | `python:3.12-slim` (via SandboxTemplate) |
-| Data-analysis sandbox | Sandbox with pandas/numpy/matplotlib for data analysis | `python:3.12-slim` (via SandboxTemplate) |
+| Code-execution sandbox | Ephemeral Python/shell execution environment | `python:3.12-slim` (base blueprint's shared [`sandbox-python`](../manifests/sandbox-python-runc.yaml) template) |
+| Data-analysis sandbox | Python sandbox that installs pandas/numpy/matplotlib on first use | `python:3.12-slim` (same shared `sandbox-python` template) |
+
+Both tool sandboxes run in the base blueprint's credential-free `sandbox-python-{runc,gvisor}` SandboxTemplate. This blueprint only adds the warm pools its tool calls check out from ([`manifests/sandbox-warm-pools.yaml`](manifests/sandbox-warm-pools.yaml)).
 
 ## Prerequisites
 
@@ -80,7 +82,7 @@ cd blueprints/agent-sandbox/agent-with-tools
 
 The installer:
 1. Auto-detects compute mode (Standard EKS vs. Auto Mode)
-2. Applies sandbox templates for both tools (code-exec + data-analysis)
+2. Applies the base blueprint's shared `sandbox-python` template and this blueprint's warm pools for both tools (code-exec + data-analysis)
 3. Deploys the agent process with IRSA credentials
 4. Deploys OpenWebUI with the agent as its backend
 5. Applies egress policies scoped to each component's needs
@@ -110,7 +112,7 @@ kubectl -n agent-sandboxes port-forward svc/openwebui 8080:8080
 3. Agent calls Bedrock Claude with the message + tool definitions
 4. If Claude requests a tool call:
    - **code_execute**: Agent creates/reuses a code-execution sandbox, runs the code via `kubectl exec`, returns stdout/stderr
-   - **data_analysis_execute**: Agent creates/reuses a data-analysis sandbox (pandas/numpy/matplotlib preinstalled), runs the snippet via `kubectl exec`, returns stdout/stderr
+   - **data_analysis_execute**: Agent creates/reuses a data-analysis sandbox, installs pandas/numpy/matplotlib on the first call in that sandbox (a minute or two), runs the snippet via `kubectl exec`, returns stdout/stderr
 5. Agent returns the final response to OpenWebUI
 
 ### Sandbox lifecycle
@@ -124,9 +126,9 @@ Both sandbox types use the same security posture as the reference agent: `readOn
 
 To add a third tool (e.g., browser automation, shell access):
 
-1. **Create a SandboxTemplate** — copy `manifests/sandbox-code-exec.yaml`, change the image and container setup
-2. **Add the tool definition** — edit `agent/tools.py` to add the tool's schema and execution function
-3. **Update egress** — if the new tool needs additional FQDN access, add entries to the allowlist manifests
+1. **Add a warm pool** — add a `SandboxWarmPool` to `manifests/sandbox-warm-pools.yaml`. If plain Python is enough, point it at the shared `sandbox-python-__TIER__` template. If the tool needs a different image, add a new SandboxTemplate (copy [`../manifests/sandbox-python-runc.yaml`](../manifests/sandbox-python-runc.yaml) and its gVisor twin) and point the pool at that.
+2. **Add the tool definition** — edit `agent/tools.py` to add the tool's schema and execution function, claiming from the new pool
+3. **Update egress** — if the new tool needs FQDN access beyond package registries, apply another allowlist from [`../egress/manifests/allowlists/`](../egress/manifests/allowlists/) or add one to `manifests/egress/`
 
 The agent discovers tools from `tools.py` at startup. No other wiring needed.
 
@@ -137,11 +139,11 @@ This blueprint uses three egress tiers:
 | Component | Tier label | Allowed destinations |
 |-----------|-----------|---------------------|
 | Agent process | `egress-tier: agent` | Bedrock, STS, OpenWebUI (cluster-internal) |
-| Code-exec sandbox | `egress-tier: sandbox` | PyPI, pythonhosted (pip install) |
-| Data-analysis sandbox | `egress-tier: sandbox` | PyPI, pythonhosted (pip install) |
+| Code-exec sandbox | `egress-tier: sandbox`, `allowlist: package-registries` | Package registries (PyPI, npm, Maven Central, Go proxy, crates.io, RubyGems) |
+| Data-analysis sandbox | `egress-tier: sandbox`, `allowlist: package-registries` | Same as code-exec |
 | OpenWebUI | `egress-tier: ui` | Agent (cluster-internal only) |
 
-The agent's egress is broader than the sandboxes' — it needs to reach Bedrock. The sandboxes only need package registries for dependency installation. OpenWebUI only talks to the agent (no external egress).
+The agent's egress is broader than the sandboxes' — it needs to reach Bedrock. The sandboxes only need package registries for dependency installation, and get them from the egress example's shared [`package-registries`](../egress/manifests/allowlists/) allowlist, which the `sandbox-python` template opts into with its `allowlist: package-registries` label. OpenWebUI only talks to the agent (no external egress).
 
 ## Conformance testing
 
@@ -160,7 +162,7 @@ The conformance test validates:
 ./install.sh uninstall
 ```
 
-Removes all blueprint-specific resources (agent deployment, OpenWebUI, sandbox templates, configmaps). Does not touch the platform infra or the egress example's policies.
+Removes all blueprint-specific resources (agent deployment, OpenWebUI, warm pools, sandbox claims, configmaps). Does not touch the platform infra or the egress example's policies, and leaves the shared `sandbox-python` templates and `package-registries` allowlist in place because other workloads may use them.
 
 ## Files in this directory
 
@@ -173,11 +175,10 @@ Removes all blueprint-specific resources (agent deployment, OpenWebUI, sandbox t
 | `agent/requirements.txt` | Python dependencies for the agent process |
 | `manifests/agent-deployment.yaml` | Agent Deployment + Service |
 | `manifests/openwebui-deployment.yaml` | OpenWebUI Deployment + Service + PVC |
-| `manifests/sandbox-code-exec-runc.yaml` | Code-exec SandboxTemplate + warm pool (Auto Mode / runc) |
-| `manifests/sandbox-code-exec-gvisor.yaml` | Code-exec SandboxTemplate + warm pool (Standard EKS / gVisor) |
-| `manifests/sandbox-jupyter-runc.yaml` | Data-analysis SandboxTemplate + warm pool (Auto Mode / runc) |
-| `manifests/sandbox-jupyter-gvisor.yaml` | Data-analysis SandboxTemplate + warm pool (Standard EKS / gVisor) |
-| `manifests/egress/` | Egress policies for agent + sandbox tiers |
-
-> SandboxClaims are rendered dynamically by `agent/tools.py` at tool-call time (they check out from the warm pools defined in the template files above), so there are no standalone claim manifests.
+| `manifests/sandbox-warm-pools.yaml` | Warm pools for both tools (`__TIER__` rendered by `install.sh`), pointing at the base blueprint's shared `sandbox-python` template |
+| `manifests/egress/` | Egress policies for the agent and OpenWebUI (sandboxes use the base egress example's `package-registries` allowlist) |
 | `README.md` | This file |
+
+Used from the base blueprint: [`../manifests/sandbox-python-runc.yaml`](../manifests/sandbox-python-runc.yaml), [`../manifests/sandbox-python-gvisor.yaml`](../manifests/sandbox-python-gvisor.yaml), and [`../egress/manifests/allowlists/{cilium,anp}/package-registries.yaml`](../egress/manifests/allowlists/).
+
+> SandboxClaims are rendered dynamically by `agent/tools.py` at tool-call time (they check out from the warm pools above), so there are no standalone claim manifests.
