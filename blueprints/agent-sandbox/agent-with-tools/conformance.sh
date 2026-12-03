@@ -70,7 +70,8 @@ req = urllib.request.Request(
     headers={'Content-Type': 'application/json'},
 )
 try:
-    resp = urllib.request.urlopen(req, timeout=120)
+    # 300s: the first data-analysis call pip-installs numpy/pandas/matplotlib.
+    resp = urllib.request.urlopen(req, timeout=300)
     print(resp.read().decode())
 except Exception as e:
     print(json.dumps({'error': str(e)}), file=sys.stderr)
@@ -138,9 +139,12 @@ fi
 log ""
 log "=== Test 3: Sandbox Egress Restriction ==="
 
-# Find any running sandbox pod from this blueprint
-SANDBOX_POD=$(kubectl -n "$NS" get pods -l agent-sandbox/managed-by=agent-with-tools \
-    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+# Find a sandbox pod bound to one of this blueprint's claims. The pods come
+# from the shared sandbox-python template, so they don't carry a
+# blueprint-specific label; the claims do, and status.sandbox.name gives the
+# pod name (pod name == sandbox name is a v1.0 guarantee).
+SANDBOX_POD=$(kubectl -n "$NS" get sandboxclaims -l agent-sandbox/managed-by=agent-with-tools \
+    -o jsonpath='{.items[0].status.sandbox.name}' 2>/dev/null || echo "")
 
 if [ -z "$SANDBOX_POD" ]; then
     log "No sandbox pod currently running — creating an ephemeral one for egress test..."

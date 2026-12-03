@@ -33,9 +33,12 @@ This blueprint exists for two reasons:
 | Subdirectory / file | Purpose |
 |---|---|
 | `agent.py` | The reference agent (Python) — five steps exercising FQDN + L3/L4 enforcement and gVisor's syscall boundary. |
-| `manifests/sandbox-agent.yaml` | The reference SandboxWarmPool + SandboxClaim + ServiceAccount + agent-script ConfigMap. The pool's `sandboxTemplateRef.name` is patched at apply time (`sandbox-agent-gvisor` on Standard EKS, `sandbox-agent-runc` on Auto Mode); the claim checks out from the pool (v1beta1 API). |
+| `manifests/agent/` | The reference agent's per-deployment resources, one file each: `serviceaccount.yaml` (IRSA-bound `sandbox-agent-sa`), `configmap.yaml` (agent script), `warmpool.yaml`, and `claim.yaml`. The pool's `sandboxTemplateRef.name` is patched at apply time (`sandbox-agent-gvisor` on Standard EKS, `sandbox-agent-runc` on Auto Mode); the claim checks out from the pool (v1beta1 API). |
 | `manifests/sandbox-agent-runc.yaml` | Agent-shaped SandboxTemplate for the runc tier — adds `python:3.12-slim`, agent-script ConfigMap mount, Bedrock env vars, and `sandbox-agent-sa` IRSA-bound ServiceAccount on top of the `sandbox-runc` shape. |
 | `manifests/sandbox-agent-gvisor.yaml` | Same as `sandbox-agent-runc` with `runtimeClassName: gvisor` and the gVisor NodePool toleration. Standard EKS only. |
+| `manifests/sandbox-python-runc.yaml` | Shared, credential-free Python SandboxTemplate for running untrusted or model-generated code — the `sandbox-agent-runc` shape without the ServiceAccount, script mount, or Bedrock env. Its pods carry `allowlist: package-registries` so `pip install` works under the egress example's [package-registries allowlist](egress/manifests/allowlists/). Used by [`agent-with-tools/`](agent-with-tools/). |
+| `manifests/sandbox-python-gvisor.yaml` | Same as `sandbox-python-runc` with `runtimeClassName: gvisor` and the gVisor NodePool toleration. Standard EKS only. |
+| `agent-with-tools/` | A long-lived agent that runs tool calls in ephemeral sandboxes built from `sandbox-python`. See [`agent-with-tools/README.md`](agent-with-tools/README.md). |
 | `manifests/kro/rgd.yaml` | KRO `ResourceGraphDefinition` exposing a single `AgentSandbox` CRD wrapping the same workload shape. Optional. |
 | `manifests/kro/instance.yaml` | Sample `AgentSandbox` instance used by the KRO composition path. |
 | `egress/` | Egress enforcement example — auto-detects compute mode and applies Cilium CNPs (Standard EKS) or native ANPs (Auto Mode), plus IRSA bootstrap for Bedrock access. See [`egress/README.md`](egress/README.md). |
@@ -69,7 +72,7 @@ The recommended path is `conformance.sh` — it auto-detects the cluster's compu
 
 ### Apply the SandboxClaim and reference agent
 
-The reference SandboxWarmPool + SandboxClaim (`manifests/sandbox-agent.yaml`) target one of the agent-shaped SandboxTemplates that ship with this blueprint — the pool references the template, the claim checks out from the pool. Apply both templates first (one of them gets claimed depending on compute mode):
+The reference SandboxWarmPool + SandboxClaim (`manifests/agent/warmpool.yaml` + `manifests/agent/claim.yaml`) target one of the agent-shaped SandboxTemplates that ship with this blueprint — the pool references the template, the claim checks out from the pool. Apply both templates first (one of them gets claimed depending on compute mode):
 
 ```bash
 kubectl apply -f manifests/sandbox-agent-runc.yaml
@@ -81,8 +84,10 @@ The SandboxWarmPool carries a `__SANDBOX_TEMPLATE__` placeholder substituted at 
 
 ```bash
 SANDBOX_TEMPLATE=sandbox-agent-gvisor   # or sandbox-agent-runc for Auto Mode
-sed "s|__SANDBOX_TEMPLATE__|$SANDBOX_TEMPLATE|g" manifests/sandbox-agent.yaml \
+kubectl apply -f manifests/agent/serviceaccount.yaml -f manifests/agent/configmap.yaml
+sed "s|__SANDBOX_TEMPLATE__|$SANDBOX_TEMPLATE|g" manifests/agent/warmpool.yaml \
     | kubectl apply -f -
+kubectl apply -f manifests/agent/claim.yaml
 ```
 
 `conformance.sh` does both the template apply and the substitution automatically based on the cluster's compute mode.
@@ -181,7 +186,7 @@ To build your own agent on this pattern:
 3. If your agent needs different IAM permissions, update the IAM role (templates at [`manifests/iam/bedrock-trust-policy.template.json`](manifests/iam/bedrock-trust-policy.template.json) and [`manifests/iam/bedrock-permissions.template.json`](manifests/iam/bedrock-permissions.template.json)).
 4. Mount your agent code into a Sandbox the same way this one does — via a ConfigMap referenced in the `Sandbox` spec.
 
-For larger agents where a ConfigMap mount is impractical, bake `agent.py` into a container image and reference it in `Sandbox.spec.podTemplate.spec.containers[].image` instead. Keep the `readOnlyRootFilesystem`, `runAsNonRoot`, `capabilities.drop: [ALL]`, and writable-workspace patterns from [`manifests/sandbox-agent.yaml`](manifests/sandbox-agent.yaml).
+For larger agents where a ConfigMap mount is impractical, bake `agent.py` into a container image and reference it in `Sandbox.spec.podTemplate.spec.containers[].image` instead. Keep the `readOnlyRootFilesystem`, `runAsNonRoot`, `capabilities.drop: [ALL]`, and writable-workspace patterns from [`manifests/sandbox-agent-runc.yaml`](manifests/sandbox-agent-runc.yaml).
 
 ## Files in this directory
 
@@ -189,9 +194,11 @@ For larger agents where a ConfigMap mount is impractical, bake `agent.py` into a
 |------|---------|
 | `agent.py` | The reference agent — 5 steps demonstrating FQDN + L3/L4 enforcement |
 | `conformance.sh` | Automated end-to-end test — applies the SandboxClaim, runs the agent, asserts PASS/BLOCKED markers |
-| `manifests/sandbox-agent.yaml` | SandboxWarmPool + SandboxClaim + ServiceAccount + agent-script ConfigMap |
+| `manifests/agent/` | ServiceAccount, agent-script ConfigMap, SandboxWarmPool, SandboxClaim — one file each |
 | `manifests/sandbox-agent-runc.yaml` | Agent-shaped SandboxTemplate for the runc tier |
 | `manifests/sandbox-agent-gvisor.yaml` | Agent-shaped SandboxTemplate for the gVisor tier |
+| `manifests/sandbox-python-{runc,gvisor}.yaml` | Shared, credential-free Python SandboxTemplate (used by `agent-with-tools/`) |
+| `agent-with-tools/` | Agent that runs tool calls in ephemeral sandboxes — see [`agent-with-tools/README.md`](agent-with-tools/README.md) |
 | `manifests/kro/{rgd,instance}.yaml` | KRO composition path — optional |
 | `basic/` | Smallest viable Sandbox deployment — see [`basic/README.md`](basic/README.md) |
 | `egress/` | Egress enforcement example (mode-aware, Cilium + ANP) — see [`egress/README.md`](egress/README.md) |

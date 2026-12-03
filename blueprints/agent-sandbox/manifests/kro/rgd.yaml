@@ -19,7 +19,7 @@
 #     endpoint isn't reachable from gVisor's Sentry network namespace).
 #   - scriptConfigMap field that mounts a user-provided agent script
 #     ConfigMap at /config and runs it from /workspace after a one-shot
-#     cp at container start. Matches the direct sandbox-agent.yaml
+#     cp at container start. Matches the direct sandbox-agent-{runc,gvisor}.yaml
 #     shape so the composed pod runs the reference agent with the
 #     same hardened execution context.
 #   - awsRegion + bedrockModelId env-var plumbing, default secure
@@ -72,7 +72,7 @@ spec:
     #    CiliumNetworkPolicy / ApplicationNetworkPolicy selects this
     #    pod without reaching into the AgentSandbox name.
     #
-    #    Container shape matches the direct sandbox-agent.yaml: cp
+    #    Container shape matches the direct sandbox-agent-{runc,gvisor}.yaml: cp
     #    the mounted agent script into a writable workspace, mark
     #    ready, and sleep so operators can kubectl exec into the
     #    pod to drive the agent. HOME=/workspace lets pip install

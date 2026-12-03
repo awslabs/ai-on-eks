@@ -1,0 +1,15 @@
+# Agent-script ConfigMap mounted by sandbox-agent-{runc,gvisor}.yaml at
+# /config/agent.py.
+#
+# Actual contents are populated by conformance.sh via
+#   kubectl create configmap --from-file=agent.py=...
+# This placeholder keeps the manifest self-contained for review.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-agent-script
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/role: runtime
+data:
+  agent.py: "# populated by install.sh from blueprints/agent-sandbox/agent.py"

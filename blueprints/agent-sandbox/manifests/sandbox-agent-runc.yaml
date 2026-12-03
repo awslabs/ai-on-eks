@@ -36,7 +36,7 @@ spec:
         agent-sandbox/role: reference-agent
     spec:
       # IRSA-bound ServiceAccount provisioned alongside the SandboxClaim.
-      # See sandbox-agent.yaml for the SA + ConfigMap that pair with this template.
+      # See agent/serviceaccount.yaml + agent/configmap.yaml for the SA + ConfigMap that pair with this template.
       serviceAccountName: sandbox-agent-sa
       # No runtimeClassName → runc (cluster default).
       containers:

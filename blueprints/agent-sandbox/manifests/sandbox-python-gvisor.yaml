@@ -1,0 +1,71 @@
+# SandboxTemplate — plain Python (gVisor tier).
+#
+# Same as sandbox-python-runc plus runtimeClassName: gvisor and the
+# gVisor NodePool toleration. See sandbox-python-runc.yaml for what this
+# template does and does not include.
+#
+# Mode compatibility:
+#   - Standard EKS (Karpenter): yes — requires the gVisor RuntimeClass
+#     + a NodePool with the runsc containerd shim installed.
+#   - EKS Auto Mode: NO — Auto Mode uses sandbox-python-runc.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: sandbox-python-gvisor
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/tier: gvisor
+    agent-sandbox/role: python
+spec:
+  networkPolicyManagement: Unmanaged
+  podTemplate:
+    metadata:
+      labels:
+        egress-tier: sandbox
+        agent-sandbox/tier: gvisor
+        agent-sandbox/role: python
+        allowlist: package-registries
+    spec:
+      runtimeClassName: gvisor
+      tolerations:
+        - key: agent-sandbox/runtime
+          operator: Equal
+          value: gvisor
+          effect: NoSchedule
+      containers:
+        - name: python-runtime
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "python sandbox ready"
+              sleep infinity
+          env:
+            - name: HOME
+              value: /workspace
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: workspace
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

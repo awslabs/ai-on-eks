@@ -1,0 +1,81 @@
+# SandboxTemplate — plain Python (runc tier).
+#
+# A credential-free Python sandbox for workloads that run untrusted or
+# model-generated code. Same image, security context, and writable
+# workspace as sandbox-agent-runc, minus the reference agent's extras:
+#   - no ServiceAccount (no IRSA, so no AWS credentials in the pod)
+#   - no agent-script ConfigMap mount
+#   - no Bedrock env vars
+#
+# The pod idles (`sleep infinity`) and callers run code in it with
+# `kubectl exec -c python-runtime`. Used by the agent-with-tools
+# blueprint's code-execution and data-analysis tools.
+#
+# Egress: the pod carries `allowlist: package-registries`, which opts it
+# into the egress example's package-registries allowlist
+# (egress/manifests/allowlists/{cilium,anp}/package-registries.yaml) so
+# `pip install --user` works. Apply that allowlist alongside this
+# template; without it, pip installs are blocked.
+#
+# Mode compatibility:
+#   - Standard EKS (Karpenter): yes
+#   - EKS Auto Mode: yes
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: sandbox-python-runc
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/tier: runc
+    agent-sandbox/role: python
+spec:
+  networkPolicyManagement: Unmanaged
+  podTemplate:
+    metadata:
+      labels:
+        egress-tier: sandbox
+        agent-sandbox/tier: runc
+        agent-sandbox/role: python
+        allowlist: package-registries
+    spec:
+      # No serviceAccountName: the namespace default SA, with no IRSA role.
+      # No runtimeClassName → runc (cluster default).
+      containers:
+        - name: python-runtime
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "python sandbox ready"
+              sleep infinity
+          env:
+            # readOnlyRootFilesystem means the default $HOME isn't writable;
+            # point it at the emptyDir so `pip install --user` has a target.
+            - name: HOME
+              value: /workspace
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: workspace
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

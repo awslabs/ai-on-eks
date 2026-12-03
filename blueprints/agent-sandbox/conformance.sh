@@ -28,8 +28,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # conformance.sh lives at blueprints/agent-sandbox/. The platform manifests
 # (RuntimeClass, SandboxTemplates, namespace) live at infra/agent-sandbox/manifests/.
-# The workload manifest (SandboxClaim sandbox-agent.yaml) lives next to this
-# script under blueprints/agent-sandbox/manifests/.
+# The workload manifests (ServiceAccount, ConfigMap, SandboxWarmPool,
+# SandboxClaim — one file each) live next to this script under
+# blueprints/agent-sandbox/manifests/agent/.
 AGENT_DIR="$SCRIPT_DIR"
 BLUEPRINT_MANIFEST_DIR="$SCRIPT_DIR/manifests"
 INFRA_DIR="$(cd "$SCRIPT_DIR/../../infra/agent-sandbox" && pwd)"
@@ -167,11 +168,13 @@ require_cluster() {
 }
 
 setup_configmap_with_real_agent() {
-    # sandbox-agent.yaml ships as a SandboxWarmPool (replicas: 0, so
-    # claims cold-start from the template) + SandboxClaim, with a
-    # templateRef placeholder and a placeholder ConfigMap. We:
-    #   1. Render the manifest with the resolved SandboxTemplate name
-    #      and apply it (creates SA + placeholder ConfigMap + Pool + Claim).
+    # manifests/agent/ ships the SA, a placeholder ConfigMap, a
+    # SandboxWarmPool (replicas: 0, so claims cold-start from the
+    # template) with a templateRef placeholder, and the SandboxClaim —
+    # one file each. We:
+    #   1. Concatenate them into one rendered manifest with the resolved
+    #      SandboxTemplate name and apply it (creates SA + placeholder
+    #      ConfigMap + Pool + Claim, in that order).
     #   2. Overwrite the ConfigMap with the real agent.py contents.
     #   3. Delete the controller-owned pod so it's recreated and the
     #      container's startup `cp /config/agent.py /workspace/agent.py`
@@ -180,9 +183,12 @@ setup_configmap_with_real_agent() {
     # always equals the sandbox name (v1.0 guarantee) — so the static
     # POD=sandbox-agent reference below remains valid.
     RENDERED_SANDBOX_MANIFEST=$(mktemp -t agent-sandbox-claim.XXXXXX.yaml)
-    sed -e "s|__SANDBOX_TEMPLATE__|$SANDBOX_TEMPLATE|g" \
-        "$BLUEPRINT_MANIFEST_DIR/sandbox-agent.yaml" \
-        > "$RENDERED_SANDBOX_MANIFEST"
+    local part
+    for part in serviceaccount configmap warmpool claim; do
+        echo "---"
+        sed -e "s|__SANDBOX_TEMPLATE__|$SANDBOX_TEMPLATE|g" \
+            "$BLUEPRINT_MANIFEST_DIR/agent/${part}.yaml"
+    done > "$RENDERED_SANDBOX_MANIFEST"
 
     log "Applying SandboxClaim (template: $SANDBOX_TEMPLATE)..."
     kubectl apply -f "$RENDERED_SANDBOX_MANIFEST" >/dev/null
