@@ -23,9 +23,9 @@ jobs:
           node-version: 20
           cache: npm
           cache-dependency-path: website/package-lock.json
-      - uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.x'
+          go-version: '1.26.11'
           cache-dependency-path: website/scripts/cluster-catalog/go.sum
 
       - name: Install dependencies
