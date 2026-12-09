@@ -3,6 +3,10 @@
     "message": "AIoEKS 로고",
     "description": "The alt text of navbar logo"
   },
+  "item.label.Cluster Builder": {
+    "message": "클러스터 빌더",
+    "description": "Navbar item with label Cluster Builder"
+  },
   "item.label.Infrastructure": {
     "message": "인프라",
     "description": "Navbar item with label Infrastructure"
