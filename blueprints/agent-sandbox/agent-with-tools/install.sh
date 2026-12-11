@@ -35,7 +35,7 @@ NS="agent-sandboxes"
 PHASE="${1:-install}"
 
 # Configurable defaults
-BEDROCK_MODEL_ID="${BEDROCK_MODEL_ID:-us.anthropic.claude-sonnet-4-20250514-v1:0}"
+BEDROCK_MODEL_ID="${BEDROCK_MODEL_ID:-us.anthropic.claude-sonnet-4-6}"
 
 # Region precedence (matches sibling blueprints):
 TFVARS_REGION=""
@@ -188,7 +188,27 @@ render_warm_pools() {
     sed -e "s|__TIER__|$1|g" "$MANIFEST_DIR/sandbox-warm-pools.yaml"
 }
 
+ensure_sandbox_auth_secret() {
+    # sandboxd in each sandbox-python pod requires a bearer token. The
+    # pods get only its SHA-256 digest; the agent gets the token. Keep an
+    # existing Secret: running sandboxes were started with its digest.
+    if kubectl -n "$NS" get secret sandbox-python-auth >/dev/null 2>&1; then
+        log "sandbox-python-auth Secret already exists — keeping it."
+        return 0
+    fi
+    log "Creating sandbox-python-auth Secret (sandboxd bearer token)..."
+    local token digest
+    token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+    digest=$(printf %s "$token" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+    kubectl -n "$NS" create secret generic sandbox-python-auth \
+        --from-literal=token="$token" \
+        --from-literal=token-sha256="$digest" >/dev/null
+}
+
 apply_sandbox_templates() {
+    ensure_sandbox_auth_secret
+    log "Applying sandbox-python ingress policy (sandboxd ports: agent only)..."
+    kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-ingress.yaml"
     log "Applying shared Python SandboxTemplate + tool warm pools (tier: $SANDBOX_TIER)..."
     kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-${SANDBOX_TIER}.yaml"
     render_warm_pools "$SANDBOX_TIER" | kubectl apply -f -
@@ -207,6 +227,7 @@ apply_egress_policies() {
     # `allowlist: package-registries`, which this policy selects.
     if [ "$COMPUTE_MODE" = "automode" ]; then
         kubectl apply -f "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml"
+        kubectl apply -f "$MANIFEST_DIR/egress/networkpolicy-agent-sandboxd.yaml"
         kubectl apply -f "$BASE_ALLOWLIST_DIR/anp/package-registries.yaml"
     else
         kubectl apply -f "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml"
@@ -318,11 +339,12 @@ uninstall() {
     kubectl delete -f "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml" --ignore-not-found 2>/dev/null || true
     kubectl delete -f "$MANIFEST_DIR/egress/cilium-openwebui-allowlist.yaml" --ignore-not-found 2>/dev/null || true
     kubectl delete -f "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml" --ignore-not-found 2>/dev/null || true
+    kubectl delete -f "$MANIFEST_DIR/egress/networkpolicy-agent-sandboxd.yaml" --ignore-not-found 2>/dev/null || true
 
-    # The shared sandbox-python templates and the package-registries
-    # allowlist belong to the base blueprint and may be used by other
-    # workloads, so they are left in place.
-    log "Leaving shared sandbox-python templates and package-registries allowlist in place."
+    # The shared sandbox-python templates, their ingress policy and auth
+    # Secret, and the package-registries allowlist belong to the base
+    # blueprint and may be used by other workloads, so they are left in place.
+    log "Leaving shared sandbox-python templates, ingress policy, auth Secret, and package-registries allowlist in place."
 
     # Remove any lingering sandbox pods created by the agent
     kubectl -n "$NS" delete sandboxclaims -l agent-sandbox/managed-by=agent-with-tools --ignore-not-found 2>/dev/null || true

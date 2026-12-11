@@ -36,8 +36,9 @@ This blueprint exists for two reasons:
 | `manifests/agent/` | The reference agent's per-deployment resources, one file each: `serviceaccount.yaml` (IRSA-bound `sandbox-agent-sa`), `configmap.yaml` (agent script), `warmpool.yaml`, and `claim.yaml`. The pool's `sandboxTemplateRef.name` is patched at apply time (`sandbox-agent-gvisor` on Standard EKS, `sandbox-agent-runc` on Auto Mode); the claim checks out from the pool (v1beta1 API). |
 | `manifests/sandbox-agent-runc.yaml` | Agent-shaped SandboxTemplate for the runc tier — adds `python:3.12-slim`, agent-script ConfigMap mount, Bedrock env vars, and `sandbox-agent-sa` IRSA-bound ServiceAccount on top of the `sandbox-runc` shape. |
 | `manifests/sandbox-agent-gvisor.yaml` | Same as `sandbox-agent-runc` with `runtimeClassName: gvisor` and the gVisor NodePool toleration. Standard EKS only. |
-| `manifests/sandbox-python-runc.yaml` | Shared, credential-free Python SandboxTemplate for running untrusted or model-generated code — the `sandbox-agent-runc` shape without the ServiceAccount, script mount, or Bedrock env. Its pods carry `allowlist: package-registries` so `pip install` works under the egress example's [package-registries allowlist](egress/manifests/allowlists/). Used by [`agent-with-tools/`](agent-with-tools/). |
+| `manifests/sandbox-python-runc.yaml` | Shared, credential-free Python SandboxTemplate for running untrusted or model-generated code through the [agent-sandbox Python SDK](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client). The unmodified `python:3.12-slim` image runs [sandboxd](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/packages/sandboxd/USER_GUIDE.md), copied in by an init container from `registry.k8s.io/agent-sandbox/sandboxd`. No ServiceAccount token, script mount, or Bedrock env. sandboxd requires the bearer token in the `sandbox-python-auth` Secret (the pod sees only its digest). Pods carry `allowlist: package-registries` so `pip install` works under the egress example's [package-registries allowlist](egress/manifests/allowlists/). Used by [`agent-with-tools/`](agent-with-tools/). |
 | `manifests/sandbox-python-gvisor.yaml` | Same as `sandbox-python-runc` with `runtimeClassName: gvisor` and the gVisor NodePool toleration. Standard EKS only. |
+| `manifests/sandbox-python-ingress.yaml` | NetworkPolicy for `sandbox-python` pods: the sandboxd ports (8080, 9090) accept traffic only from pods labeled `sandbox-python/client: "true"`. |
 | `agent-with-tools/` | A long-lived agent that runs tool calls in ephemeral sandboxes built from `sandbox-python`. See [`agent-with-tools/README.md`](agent-with-tools/README.md). |
 | `manifests/kro/rgd.yaml` | KRO `ResourceGraphDefinition` exposing a single `AgentSandbox` CRD wrapping the same workload shape. Optional. |
 | `manifests/kro/instance.yaml` | Sample `AgentSandbox` instance used by the KRO composition path. |
@@ -197,7 +198,8 @@ For larger agents where a ConfigMap mount is impractical, bake `agent.py` into a
 | `manifests/agent/` | ServiceAccount, agent-script ConfigMap, SandboxWarmPool, SandboxClaim — one file each |
 | `manifests/sandbox-agent-runc.yaml` | Agent-shaped SandboxTemplate for the runc tier |
 | `manifests/sandbox-agent-gvisor.yaml` | Agent-shaped SandboxTemplate for the gVisor tier |
-| `manifests/sandbox-python-{runc,gvisor}.yaml` | Shared, credential-free Python SandboxTemplate (used by `agent-with-tools/`) |
+| `manifests/sandbox-python-{runc,gvisor}.yaml` | Shared, credential-free Python + sandboxd SandboxTemplate for the agent-sandbox SDK (used by `agent-with-tools/`) |
+| `manifests/sandbox-python-ingress.yaml` | Limits sandboxd access on `sandbox-python` pods to labeled clients |
 | `agent-with-tools/` | Agent that runs tool calls in ephemeral sandboxes — see [`agent-with-tools/README.md`](agent-with-tools/README.md) |
 | `manifests/kro/{rgd,instance}.yaml` | KRO composition path — optional |
 | `basic/` | Smallest viable Sandbox deployment — see [`basic/README.md`](basic/README.md) |
