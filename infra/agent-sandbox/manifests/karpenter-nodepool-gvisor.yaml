@@ -52,17 +52,25 @@ spec:
     #!/bin/bash
     set -euxo pipefail
 
-    # Install gVisor runsc binary + containerd shim from the official
-    # Google release channel. Using `release/latest/` alias keeps
-    # this blueprint self-updating. Production deployments should
-    # pin to a specific release tag and bump via CI.
+    # Install gVisor from the official Google release channel. Since
+    # 2026-07 gVisor ships each release as a single tarball holding
+    # runsc, containerd-shim-runsc-v1, and a gvisor-bin/ directory of
+    # sidecar binaries that runsc loads from next to itself — the old
+    # standalone runsc / containerd-shim-runsc-v1 downloads now 404.
+    # See https://gvisor.dev/docs/user_guide/install/.
+    # Using `release/latest/` keeps this blueprint self-updating.
+    # Production deployments should pin to a specific release date
+    # (release/<yyyymmdd>/) and bump via CI.
     ARCH=$(uname -m)
+    GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
     mkdir -p /tmp/gvisor && cd /tmp/gvisor
 
-    curl -fsSL -o runsc "https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}/runsc"
-    curl -fsSL -o containerd-shim-runsc-v1 "https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}/containerd-shim-runsc-v1"
-    chmod +x runsc containerd-shim-runsc-v1
-    mv runsc containerd-shim-runsc-v1 /usr/local/bin/
+    curl -fsSL -o gvisor.tar.bz2 "${GVISOR_URL}/gvisor.tar.bz2"
+    curl -fsSL -o gvisor.tar.bz2.sha512 "${GVISOR_URL}/gvisor.tar.bz2.sha512"
+    sha512sum -c gvisor.tar.bz2.sha512
+    # Keep runsc and gvisor-bin/ together in /usr/local/bin.
+    tar -xjf gvisor.tar.bz2 -C /usr/local/bin
+    /usr/local/bin/runsc --version
 
     # Register runsc with containerd. AL2023 / EKS 1.34 ships with
     # containerd v2 which uses the `io.containerd.cri.v1.runtime.*`
