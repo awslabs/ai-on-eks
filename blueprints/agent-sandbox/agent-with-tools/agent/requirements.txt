@@ -1,0 +1,5 @@
+boto3>=1.34.0
+flask>=3.0.0
+requests>=2.31.0
+# agent-sandbox Python SDK; the grpc extra is required for the sandboxd runtime.
+k8s-agent-sandbox[grpc]==1.0.14

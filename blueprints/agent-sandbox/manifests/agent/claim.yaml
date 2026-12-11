@@ -1,0 +1,13 @@
+# SandboxClaim for the reference agent. Checks out a sandbox from
+# sandbox-agent-pool (warmpool.yaml). The runtime spec lives in the
+# SandboxTemplate the pool references; the claim only binds to it.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxClaim
+metadata:
+  name: sandbox-agent
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/role: runtime
+spec:
+  warmPoolRef:
+    name: sandbox-agent-pool

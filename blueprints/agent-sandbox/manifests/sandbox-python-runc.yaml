@@ -1,0 +1,143 @@
+# SandboxTemplate — Python + sandboxd (runc tier).
+#
+# A credential-free Python sandbox for running untrusted or
+# model-generated code, driven through the agent-sandbox SDK
+# (`pip install k8s-agent-sandbox[grpc]`). Same image, security context,
+# and writable workspace as sandbox-agent-runc, minus the reference
+# agent's extras: no ServiceAccount token (no AWS or Kubernetes
+# credentials in the pod), no agent-script ConfigMap, no Bedrock env.
+#
+# Runtime: sandboxd, the agent-sandbox runtime daemon, serving the SDK's
+# process API (gRPC :9090) and filesystem API (REST :8080). It uses the
+# "inject" topology from the sandboxd user guide: an init container copies
+# the sandboxd binary from the official release image into the pod, and
+# the unmodified python:3.12-slim image runs it. Commands therefore run
+# inside the Python image, so `python` and `pip` are available.
+# See https://github.com/kubernetes-sigs/agent-sandbox/blob/main/packages/sandboxd/USER_GUIDE.md
+#
+# Client authentication: sandboxd requires a bearer token. The pod only
+# sees the token's SHA-256 digest, read from the `sandbox-python-auth`
+# Secret (key `token-sha256`), so code in the sandbox cannot recover the
+# token. Clients read the token itself (key `token`) and pass it to
+# SandboxdInClusterConnectionConfig(auth_token=...). Create the Secret
+# before applying this template; pods won't start without it:
+#
+#   TOKEN=$(openssl rand -hex 32)
+#   kubectl -n agent-sandboxes create secret generic sandbox-python-auth \
+#     --from-literal=token="$TOKEN" \
+#     --from-literal=token-sha256="$(printf %s "$TOKEN" | sha256sum | cut -d' ' -f1)"
+#
+# Network: apply sandbox-python-ingress.yaml alongside this template. It
+# admits traffic to the sandboxd ports only from pods labeled
+# `sandbox-python/client: "true"`. Egress: pods carry
+# `allowlist: package-registries`, which opts them into the egress
+# example's package-registries allowlist
+# (egress/manifests/allowlists/{cilium,anp}/package-registries.yaml) so
+# `pip install --user` works.
+#
+# Mode compatibility:
+#   - Standard EKS (Karpenter): yes
+#   - EKS Auto Mode: yes
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: sandbox-python-runc
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/tier: runc
+    agent-sandbox/role: python
+spec:
+  networkPolicyManagement: Unmanaged
+  podTemplate:
+    metadata:
+      labels:
+        egress-tier: sandbox
+        agent-sandbox/tier: runc
+        agent-sandbox/role: python
+        allowlist: package-registries
+    spec:
+      # No serviceAccountName (namespace default SA, no IRSA role) and no
+      # mounted API token, so sandbox code holds no credentials.
+      automountServiceAccountToken: false
+      # No runtimeClassName → runc (cluster default).
+      initContainers:
+        - name: install-sandboxd
+          image: registry.k8s.io/agent-sandbox/sandboxd:v1.0.14
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c", "cp /usr/local/bin/sandboxd /sandboxd-bin/sandboxd"]
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "250m"
+              memory: "128Mi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: sandboxd-bin
+              mountPath: /sandboxd-bin
+      containers:
+        - name: python-runtime
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command: ["/sandboxd-bin/sandboxd"]
+          args:
+            - --root-dir=/workspace
+            - --auth-token-sha256=$(SANDBOXD_TOKEN_SHA256)
+          env:
+            # readOnlyRootFilesystem means the default $HOME isn't writable;
+            # point it at the emptyDir so `pip install --user` has a target.
+            - name: HOME
+              value: /workspace
+            # Digest only. sandboxd passes its environment to every command,
+            # and a digest reveals nothing about the token.
+            - name: SANDBOXD_TOKEN_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: sandbox-python-auth
+                  key: token-sha256
+          ports:
+            - containerPort: 8080
+              name: sandboxd-rest
+            - containerPort: 9090
+              name: sandboxd-grpc
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+            - name: sandboxd-bin
+              mountPath: /sandboxd-bin
+              readOnly: true
+      volumes:
+        - name: workspace
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: sandboxd-bin
+          emptyDir: {}
