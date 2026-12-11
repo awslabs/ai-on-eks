@@ -1,0 +1,4 @@
+crdInstaller:
+  upgradeCRDs: true
+webhookServerSecret:
+  enabled: false
