@@ -9,7 +9,7 @@ The server is a standard Flask app running on port 8000. OpenWebUI
 is configured to use it as a custom OpenAI-compatible backend.
 
 Environment variables:
-  BEDROCK_MODEL_ID  — Claude model to use (default: Claude Sonnet 4)
+  BEDROCK_MODEL_ID  — Claude model to use (default: Claude Sonnet 4.6)
   AWS_REGION        — AWS region for Bedrock (default: us-east-1)
   SANDBOX_NAMESPACE — namespace for sandbox pods (default: agent-sandboxes)
   SANDBOX_TIER      — runtime tier: runc or gvisor (default: runc)
@@ -46,7 +46,7 @@ app = Flask(__name__)
 
 BEDROCK_MODEL_ID = os.environ.get(
     "BEDROCK_MODEL_ID",
-    "us.anthropic.claude-sonnet-4-20250514-v1:0",
+    "us.anthropic.claude-sonnet-4-6",
 )
 AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
 AGENT_PORT = int(os.environ.get("AGENT_PORT", "8000"))

@@ -36,8 +36,8 @@ In production agent platforms (Modal, E2B, Daytona, Anthropic Code Execution, Op
 │  │ OpenWebUI        │────▶│ Agent process                  │   │
 │  │ (unsandboxed)    │     │ (unsandboxed; long-lived)      │   │
 │  │ port 8080        │     │   - calls Bedrock Claude       │   │
-│  └──────────────────┘     │   - maps tool calls to sandbox │   │
-│                           │     CRDs via kubectl exec      │   │
+│  └──────────────────┘     │   - runs tool calls in sandboxes│  │
+│                           │     via the agent-sandbox SDK  │   │
 │                           └──┬─────────────────────────────┘   │
 │                              │                                 │
 │           ┌──────────────────┼─────────────────────┐           │
@@ -111,13 +111,35 @@ kubectl -n agent-sandboxes port-forward svc/openwebui 8080:8080
 2. OpenWebUI forwards to the agent's OpenAI-compatible API endpoint
 3. Agent calls Bedrock Claude with the message + tool definitions
 4. If Claude requests a tool call:
-   - **code_execute**: Agent creates/reuses a code-execution sandbox, runs the code via `kubectl exec`, returns stdout/stderr
-   - **data_analysis_execute**: Agent creates/reuses a data-analysis sandbox, installs pandas/numpy/matplotlib on the first call in that sandbox (a minute or two), runs the snippet via `kubectl exec`, returns stdout/stderr
+   - **code_execute**: Agent creates/reuses a code-execution sandbox, writes the code into it and runs it, returns stdout/stderr
+   - **data_analysis_execute**: Agent creates/reuses a data-analysis sandbox, installs pandas/numpy/matplotlib on the first call in that sandbox (a minute or two), runs the snippet, returns stdout/stderr
 5. Agent returns the final response to OpenWebUI
+
+### Talking to sandboxes: the agent-sandbox SDK
+
+The agent uses the official [agent-sandbox Python SDK](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client) (`k8s-agent-sandbox`) for every sandbox operation. The core of `agent/tools.py` is:
+
+```python
+client = SandboxClient(
+    connection_config=SandboxdInClusterConnectionConfig(
+        mode="in-cluster-pod-ip", auth_token=SecretStr(os.environ["SANDBOXD_TOKEN"])
+    ),
+    cleanup=True,
+)
+sandbox = client.create_sandbox(warmpool="sandbox-code-exec-gvisor-pool", namespace="agent-sandboxes")
+sandbox.files.write("run_code.py", code)
+result = sandbox.commands.run("python run_code.py", command_timeout=60)
+```
+
+`create_sandbox` checks a sandbox out of the warm pool through a SandboxClaim. `files.write` and `commands.run` go to [sandboxd](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/packages/sandboxd/USER_GUIDE.md), the runtime daemon the shared `sandbox-python` template runs inside each sandbox. The agent connects to the sandbox's pod IP directly, so it needs no `kubectl`, no `pods/exec` permission, and no port-forward. Its Role only covers SandboxClaims and Sandboxes.
+
+Access to sandboxd is restricted two ways:
+- **Network:** the base blueprint's `sandbox-python-ingress` NetworkPolicy admits the sandboxd ports only from pods labeled `sandbox-python/client: "true"`, which the agent carries.
+- **Token:** sandboxd requires a bearer token. `install.sh` creates it in the `sandbox-python-auth` Secret. The agent gets the token, and the sandboxes get only its SHA-256 digest, so code running in a sandbox can't recover it.
 
 ### Sandbox lifecycle
 
-- **Code-execution sandboxes** are ephemeral — one per tool call. The agent claims a SandboxClaim, executes the code, captures output, and the sandbox can be cleaned up (or reused within a session).
+- **Code-execution sandboxes** are created per conversation and reused for its tool calls. The SDK deletes the claims it created when the agent exits.
 - **Data-analysis sandboxes** reuse the same sandbox pod across tool calls within a session (avoiding repeated cold starts), but each call runs a fresh Python interpreter — variables and imports do **not** persist between calls, so each snippet must be self-contained. (A kernel-backed sandbox that preserves interpreter state across calls is a possible future enhancement.)
 
 Both sandbox types use the same security posture as the reference agent: `readOnlyRootFilesystem`, `runAsNonRoot`, `capabilities.drop: [ALL]`, writable workspace via emptyDir, FQDN egress allowlist.
@@ -127,7 +149,7 @@ Both sandbox types use the same security posture as the reference agent: `readOn
 To add a third tool (e.g., browser automation, shell access):
 
 1. **Add a warm pool** — add a `SandboxWarmPool` to `manifests/sandbox-warm-pools.yaml`. If plain Python is enough, point it at the shared `sandbox-python-__TIER__` template. If the tool needs a different image, add a new SandboxTemplate (copy [`../manifests/sandbox-python-runc.yaml`](../manifests/sandbox-python-runc.yaml) and its gVisor twin) and point the pool at that.
-2. **Add the tool definition** — edit `agent/tools.py` to add the tool's schema and execution function, claiming from the new pool
+2. **Add the tool definition** — edit `agent/tools.py` to add the tool's schema and an execution function that calls `_get_sandbox(...)` with the new pool and then `sandbox.commands.run(...)`
 3. **Update egress** — if the new tool needs FQDN access beyond package registries, apply another allowlist from [`../egress/manifests/allowlists/`](../egress/manifests/allowlists/) or add one to `manifests/egress/`
 
 The agent discovers tools from `tools.py` at startup. No other wiring needed.

@@ -91,7 +91,8 @@ RESPONSE_1=$(call_agent "$PAYLOAD_1")
 log "Response received (${#RESPONSE_1} chars)"
 
 # Validate the response contains the expected result (1024)
-if echo "$RESPONSE_1" | grep -q "1024"; then
+# The model may format the number as 1024 or 1,024.
+if echo "$RESPONSE_1" | grep -qE "1,?024"; then
     log "PASS: Code execution returned correct result (1024)"
 else
     echo "Response: $RESPONSE_1"

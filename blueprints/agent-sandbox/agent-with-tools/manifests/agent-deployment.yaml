@@ -1,10 +1,12 @@
 # Agent process — Deployment + Service + RBAC.
 #
 # The agent runs unsandboxed as a normal pod. It talks to Bedrock for
-# reasoning and uses kubectl exec to dispatch tool calls into sandbox
-# pods. IRSA provides Bedrock credentials; a ClusterRole binding gives
-# it pod exec + sandboxclaim create permissions in the agent-sandboxes
-# namespace.
+# reasoning and runs tool calls in sandboxes through the agent-sandbox
+# Python SDK (k8s-agent-sandbox): the SDK creates SandboxClaims against
+# the tool warm pools, then talks to sandboxd inside each sandbox over
+# the pod network. IRSA provides Bedrock credentials; a namespaced Role
+# lets it manage SandboxClaims and read Sandboxes. It has no pods/exec
+# permission.
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -20,18 +22,15 @@ metadata:
   name: agent-orchestrator-role
   namespace: agent-sandboxes
 rules:
-  # Create/get/delete SandboxClaims for tool invocations
+  # The SDK creates a SandboxClaim per tool sandbox, watches it until it
+  # binds, and deletes it on cleanup.
   - apiGroups: ["extensions.agents.x-k8s.io"]
     resources: ["sandboxclaims"]
-    verbs: ["create", "get", "list", "delete"]
-  # Exec into sandbox pods for code execution
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
-  # Get pod status to check readiness
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch", "delete"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # The SDK reads the bound Sandbox's readiness and pod IP.
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -78,6 +77,9 @@ spec:
       labels:
         app: agent-orchestrator
         egress-tier: agent
+        # Admitted to the sandboxd ports by the base blueprint's
+        # sandbox-python-ingress NetworkPolicy.
+        sandbox-python/client: "true"
       annotations:
         instrumentation.opentelemetry.io/inject-python: "false"
         instrumentation.opentelemetry.io/inject-java: "false"
@@ -95,9 +97,6 @@ spec:
             - |
               cp /config/*.py /workspace/
               cp /config/requirements.txt /workspace/
-              # Download kubectl (best-effort — tool calls degrade gracefully without it)
-              python /workspace/tools.py --download-kubectl || echo "WARN: kubectl download failed, tool calls will not work"
-              export PATH="/workspace:$PATH"
               pip install --no-cache-dir --disable-pip-version-check --user \
                 -r /workspace/requirements.txt
               cd /workspace
@@ -115,6 +114,12 @@ spec:
               value: "8000"
             - name: HOME
               value: /workspace
+            # Bearer token for sandboxd. Sandboxes only hold its digest.
+            - name: SANDBOXD_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sandbox-python-auth
+                  key: token
           ports:
             - containerPort: 8000
               name: http

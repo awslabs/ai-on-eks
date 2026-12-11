@@ -1,0 +1,31 @@
+# Egress from the agent-orchestrator to sandboxd on sandbox-python pods
+# (EKS Auto Mode).
+#
+# On Auto Mode, anp-agent-allowlist.yaml puts the agent under default-deny
+# egress and only allows FQDN destinations, so in-cluster traffic to the
+# sandboxes needs its own allow rule. Policies are additive, so this adds
+# the sandboxd ports to what the ANP allows. On Standard EKS the Cilium
+# policy (cilium-agent-allowlist.yaml) already covers this.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-orchestrator-sandboxd-egress
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/role: agent-with-tools
+spec:
+  podSelector:
+    matchLabels:
+      egress-tier: agent
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              agent-sandbox/role: python
+      ports:
+        - port: 8080
+          protocol: TCP
+        - port: 9090
+          protocol: TCP

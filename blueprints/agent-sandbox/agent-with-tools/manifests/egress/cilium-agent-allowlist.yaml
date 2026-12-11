@@ -1,7 +1,8 @@
 # Egress allowlist for the agent-orchestrator pod (Cilium backend).
 #
-# The agent needs Bedrock + STS (for model calls) and the Pod Identity
-# credential endpoint. It does NOT need PyPI — only the sandboxes do.
+# The agent needs Bedrock + STS (model calls), PyPI (it pip-installs its
+# own requirements at startup), the Kubernetes API (the sandbox SDK
+# manages SandboxClaims), and the sandboxd ports on sandbox pods.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -31,8 +32,6 @@ spec:
               - matchName: "pypi.org"
               - matchPattern: "*.pypi.org"
               - matchPattern: "*.pythonhosted.org"
-              - matchPattern: "*.dl.k8s.io"
-              - matchName: "dl.k8s.io"
               - matchPattern: "*.debian.org"
               - matchPattern: "*.ubuntu.com"
 
@@ -60,13 +59,11 @@ spec:
             - port: "443"
               protocol: TCP
 
-    # PyPI + kubectl download + apt repos
+    # PyPI (agent requirements) + apt repos
     - toFQDNs:
         - matchName: "pypi.org"
         - matchPattern: "*.pypi.org"
         - matchPattern: "*.pythonhosted.org"
-        - matchName: "dl.k8s.io"
-        - matchPattern: "*.dl.k8s.io"
         - matchPattern: "*.debian.org"
         - matchPattern: "*.ubuntu.com"
       toPorts:
@@ -74,7 +71,7 @@ spec:
             - port: "443"
               protocol: TCP
 
-    # Kubernetes API server (for kubectl to manage sandbox pods)
+    # Kubernetes API server (the sandbox SDK manages SandboxClaims)
     - toEntities:
         - kube-apiserver
       toPorts:
@@ -84,11 +81,14 @@ spec:
             - port: "6443"
               protocol: TCP
 
-    # Cluster-internal (OpenWebUI + sandbox pods)
+    # Cluster-internal: OpenWebUI, and sandboxd on sandbox pods
+    # (REST :8080, gRPC :9090)
     - toEndpoints:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: agent-sandboxes
       toPorts:
         - ports:
             - port: "8080"
+              protocol: TCP
+            - port: "9090"
               protocol: TCP
