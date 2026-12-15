@@ -1,7 +1,13 @@
 # Egress allowlist for the agent-orchestrator pod (ANP backend — Auto Mode).
 #
-# Native ApplicationNetworkPolicy equivalent of cilium-agent-allowlist.yaml.
-# Auto Mode's wildcard limitation means we enumerate common Bedrock regions.
+# Auto Mode equivalent of cilium-agent-allowlist.yaml. Once this policy
+# selects the agent, all of its egress is denied except what is listed
+# here, DNS included.
+#
+# __COREDNS_IP__ and __KUBERNETES_SVC_IP__ are rendered by install.sh from
+# the cluster's Service CIDR (the .10 and .1 addresses). Auto Mode runs
+# CoreDNS on each node at the .10 address; see
+# https://docs.aws.amazon.com/eks/latest/userguide/auto-net-pol.html
 apiVersion: networking.k8s.aws/v1alpha1
 kind: ApplicationNetworkPolicy
 metadata:
@@ -14,16 +20,45 @@ spec:
   podSelector:
     matchLabels:
       egress-tier: agent
+  policyTypes:
+    - Egress
   egress:
-    - ports:
-        - port: 443
-          protocol: TCP
-      to:
+    # DNS (CoreDNS)
+    - to:
+        - ipBlock:
+            cidr: __COREDNS_IP__/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Kubernetes API (the sandbox SDK manages SandboxClaims)
+    - to:
+        - ipBlock:
+            cidr: __KUBERNETES_SVC_IP__/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # sandboxd on sandbox-python pods (REST :8080, gRPC :9090)
+    - to:
+        - podSelector:
+            matchLabels:
+              agent-sandbox/role: python
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+    # Bedrock + STS (IRSA) + PyPI (the agent pip-installs its requirements)
+    - to:
         - domainNames:
             - "bedrock-runtime.us-east-1.amazonaws.com"
             - "bedrock-runtime.us-west-2.amazonaws.com"
             - "sts.us-east-1.amazonaws.com"
             - "sts.us-west-2.amazonaws.com"
-            - "*.amazonaws.com"
-  policyTypes:
-    - Egress
+            - "sts.amazonaws.com"
+            - "pypi.org"
+            - "files.pythonhosted.org"
+      ports:
+        - protocol: TCP
+          port: 443
