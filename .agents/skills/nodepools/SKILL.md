@@ -19,11 +19,13 @@ infra/base/terraform/
 │   ├── karpenter/                            # NodePool + EC2NodeClass manifests (standard Karpenter)
 │   │   ├── default.yaml
 │   │   ├── gpu.yaml
+│   │   ├── graviton.yaml
 │   │   ├── neuron.yaml
 │   │   └── <your-nodepool>.yaml
 │   ├── auto-mode/                            # NodePool + NodeClass manifests (EKS Auto Mode)
 │   │   ├── default.yaml
 │   │   ├── gpu.yaml
+│   │   ├── graviton.yaml
 │   │   └── neuron.yaml
 │   └── templates/                            # EC2NodeClass spec templates (Karpenter mode only)
 │       ├── al2023_ec2nodeclass.tpl
@@ -413,6 +415,7 @@ spec:
 |------|------|---------------------|---------|-------|
 | `default` | `default.yaml` | c, m, r | Always on (not in map) | None |
 | `gpu` | `gpu.yaml` | g (gen > 4) | `true` | `nvidia.com/gpu:NoSchedule` |
+| `graviton` | `graviton.yaml` | c, m, r (arm64, gen > 4) | Always on (not in map) | `accelerator=graviton:NoSchedule` |
 | `neuron` | `neuron.yaml` | inf2, trn1, trn2 | `true` | `aws.amazon.com/neuron:NoSchedule` |
 
 ## Using NodePools in a Blueprint
