@@ -220,14 +220,25 @@ apply_sandbox_templates() {
     fi
 }
 
+render_anp_agent_allowlist() {
+    # The Auto Mode agent policy allows CoreDNS and the Kubernetes API by
+    # IP: the .10 and .1 addresses of the cluster's Service CIDR.
+    local cidr coredns_ip api_ip
+    cidr=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" \
+        --query 'cluster.kubernetesNetworkConfig.serviceIpv4Cidr' --output text)
+    coredns_ip=$(python3 -c "import ipaddress,sys; print(ipaddress.ip_network(sys.argv[1])[10])" "$cidr")
+    api_ip=$(python3 -c "import ipaddress,sys; print(ipaddress.ip_network(sys.argv[1])[1])" "$cidr")
+    sed -e "s|__COREDNS_IP__|$coredns_ip|g" -e "s|__KUBERNETES_SVC_IP__|$api_ip|g" \
+        "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml"
+}
+
 apply_egress_policies() {
     log "Applying egress policies ($COMPUTE_MODE mode)..."
     # Sandboxes use the base egress example's package-registries allowlist.
     # The shared sandbox-python template labels its pods
     # `allowlist: package-registries`, which this policy selects.
     if [ "$COMPUTE_MODE" = "automode" ]; then
-        kubectl apply -f "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml"
-        kubectl apply -f "$MANIFEST_DIR/egress/networkpolicy-agent-sandboxd.yaml"
+        render_anp_agent_allowlist | kubectl apply -f -
         kubectl apply -f "$BASE_ALLOWLIST_DIR/anp/package-registries.yaml"
     else
         kubectl apply -f "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml"
@@ -338,8 +349,7 @@ uninstall() {
     # Remove this blueprint's egress policies
     kubectl delete -f "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml" --ignore-not-found 2>/dev/null || true
     kubectl delete -f "$MANIFEST_DIR/egress/cilium-openwebui-allowlist.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl delete -f "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl delete -f "$MANIFEST_DIR/egress/networkpolicy-agent-sandboxd.yaml" --ignore-not-found 2>/dev/null || true
+    kubectl -n "$NS" delete applicationnetworkpolicy agent-orchestrator-allowlist --ignore-not-found 2>/dev/null || true
 
     # The shared sandbox-python templates, their ingress policy and auth
     # Secret, and the package-registries allowlist belong to the base
