@@ -1,0 +1,1 @@
+"use strict";(Array.isArray(globalThis.webpackChunkdoeks_website)?globalThis.webpackChunkdoeks_website:globalThis.webpackChunkdoeks_website=[]).push([[6236],{6236(e,s,a){a.d(s,{createCynefinServices:()=>i.t});var i=a(9760);a(184)}}]);

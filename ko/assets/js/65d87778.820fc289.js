@@ -1,0 +1,1 @@
+"use strict";(Array.isArray(globalThis.webpackChunkdoeks_website)?globalThis.webpackChunkdoeks_website:globalThis.webpackChunkdoeks_website=[]).push([[3867],{6282(e){e.exports=JSON.parse('{"metadata":{"permalink":"/ai-on-eks/ko/blog","page":1,"postsPerPage":10,"totalPages":1,"totalCount":0,"blogDescription":"Blog","blogTitle":"Blog"}}')}}]);

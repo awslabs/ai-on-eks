@@ -1,0 +1,1 @@
+"use strict";(Array.isArray(globalThis.webpackChunkdoeks_website)?globalThis.webpackChunkdoeks_website:globalThis.webpackChunkdoeks_website=[]).push([[2194],{2194(e,s,a){a.d(s,{createTreemapServices:()=>b.d});var b=a(1048);a(184)}}]);

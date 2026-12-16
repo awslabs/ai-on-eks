@@ -1,0 +1,1 @@
+"use strict";(Array.isArray(globalThis.webpackChunkdoeks_website)?globalThis.webpackChunkdoeks_website:globalThis.webpackChunkdoeks_website=[]).push([[3192],{3192(e,s,a){a.d(s,{createArchitectureServices:()=>i.S});var i=a(4549);a(184)}}]);
