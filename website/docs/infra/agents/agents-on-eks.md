@@ -95,7 +95,7 @@ enable_milvus               = true
 enable_mcp_gateway_registry = true
 max_user_namespaces         = 16384
 acm_certificate_domain      = "agents.example.com"  # Update with your domain
-allowed_inbound_cidrs       = "0.0.0.0/0"           # Restrict inbound IPs
+allowed_inbound_cidrs       = "203.0.113.10/32"           # Restrict inbound IPs
 ```
 
 ### Step 3: Deploy
@@ -150,7 +150,7 @@ The MCP Gateway Registry will be available at `https://mcpregistry.<your-domain>
 | `region` | AWS region | `us-west-2` |
 | `eks_cluster_version` | EKS version | `1.34` |
 | `acm_certificate_domain` | Domain for TLS certificates | `""` (required) |
-| `allowed_inbound_cidrs` | CIDR ranges allowed through load balancer | `0.0.0.0/0` |
+| `allowed_inbound_cidrs` | CIDR ranges allowed through load balancer | `203.0.113.10/32` |
 | `enable_langfuse` | Deploy Langfuse | `true` |
 | `enable_gitlab` | Deploy GitLab | `true` |
 | `enable_milvus` | Deploy Milvus | `true` |
@@ -162,7 +162,7 @@ The MCP Gateway Registry will be available at `https://mcpregistry.<your-domain>
 The `allowed_inbound_cidrs` variable controls which IP ranges can access services through the load balancer. Restrict this to your organization's IP ranges:
 
 ```hcl
-allowed_inbound_cidrs = "10.0.0.0/8,192.168.1.0/24"
+allowed_inbound_cidrs = "203.0.113.10/32"
 ```
 
 Ensure the CIDR includes your developer IPs and GitLab Runner node IPs for CI/CD pipelines.
