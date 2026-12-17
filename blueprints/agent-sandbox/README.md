@@ -36,6 +36,9 @@ This blueprint exists for two reasons:
 | `manifests/sandbox-agent.yaml` | The reference SandboxWarmPool + SandboxClaim + ServiceAccount + agent-script ConfigMap. The pool's `sandboxTemplateRef.name` is patched at apply time (`sandbox-agent-gvisor` on Standard EKS, `sandbox-agent-runc` on Auto Mode); the claim checks out from the pool (v1beta1 API). |
 | `manifests/sandbox-agent-runc.yaml` | Agent-shaped SandboxTemplate for the runc tier — adds `python:3.12-slim`, agent-script ConfigMap mount, Bedrock env vars, and `sandbox-agent-sa` IRSA-bound ServiceAccount on top of the `sandbox-runc` shape. |
 | `manifests/sandbox-agent-gvisor.yaml` | Same as `sandbox-agent-runc` with `runtimeClassName: gvisor` and the gVisor NodePool toleration. Standard EKS only. |
+| `manifests/sandbox-python-{runc,gvisor}.yaml` | Shared, credential-free Python SandboxTemplate for running model-generated code through the [agent-sandbox Python SDK](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client). Runs [sandboxd](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/packages/sandboxd/USER_GUIDE.md) in `python:3.12-slim` with pinned numpy/pandas/matplotlib; no ServiceAccount token. Used by [`agent-with-tools/`](agent-with-tools/). |
+| `manifests/sandbox-python-ingress.yaml` | NetworkPolicy: the sandboxd ports on `sandbox-python` pods accept traffic only from pods labeled `sandbox-python/client: "true"`. |
+| `agent-with-tools/` | A long-lived agent that runs each tool call in a fresh `sandbox-python` sandbox through the SDK. See [`agent-with-tools/README.md`](agent-with-tools/README.md). |
 | `manifests/kro/rgd.yaml` | KRO `ResourceGraphDefinition` exposing a single `AgentSandbox` CRD wrapping the same workload shape. Optional. |
 | `manifests/kro/instance.yaml` | Sample `AgentSandbox` instance used by the KRO composition path. |
 | `egress/` | Egress enforcement example — auto-detects compute mode and applies Cilium CNPs (Standard EKS) or native ANPs (Auto Mode), plus IRSA bootstrap for Bedrock access. See [`egress/README.md`](egress/README.md). |
@@ -192,6 +195,9 @@ For larger agents where a ConfigMap mount is impractical, bake `agent.py` into a
 | `manifests/sandbox-agent.yaml` | SandboxWarmPool + SandboxClaim + ServiceAccount + agent-script ConfigMap |
 | `manifests/sandbox-agent-runc.yaml` | Agent-shaped SandboxTemplate for the runc tier |
 | `manifests/sandbox-agent-gvisor.yaml` | Agent-shaped SandboxTemplate for the gVisor tier |
+| `manifests/sandbox-python-{runc,gvisor}.yaml` | Shared Python + sandboxd SandboxTemplate for the agent-sandbox SDK |
+| `manifests/sandbox-python-ingress.yaml` | Limits sandboxd access on `sandbox-python` pods to labeled clients |
+| `agent-with-tools/` | Agent that runs tool calls in sandboxes — see [`agent-with-tools/README.md`](agent-with-tools/README.md) |
 | `manifests/kro/{rgd,instance}.yaml` | KRO composition path — optional |
 | `basic/` | Smallest viable Sandbox deployment — see [`basic/README.md`](basic/README.md) |
 | `egress/` | Egress enforcement example (mode-aware, Cilium + ANP) — see [`egress/README.md`](egress/README.md) |
