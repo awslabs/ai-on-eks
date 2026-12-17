@@ -14,7 +14,7 @@ metadata:
   name: agent-orchestrator-sa
   namespace: agent-sandboxes
   # IRSA annotation added at install time:
-  #   eks.amazonaws.com/role-arn: <BEDROCK_ROLE_ARN>
+  #   eks.amazonaws.com/role-arn: <agent IAM role ARN>
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -108,8 +108,8 @@ spec:
               value: __BEDROCK_MODEL_ID__
             - name: SANDBOX_NAMESPACE
               value: agent-sandboxes
-            - name: SANDBOX_TIER
-              value: __SANDBOX_TIER__
+            - name: SANDBOX_POOL
+              value: agent-with-tools-pool
             - name: AGENT_PORT
               value: "8000"
             - name: HOME

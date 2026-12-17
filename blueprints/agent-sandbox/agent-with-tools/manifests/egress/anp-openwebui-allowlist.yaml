@@ -1,0 +1,38 @@
+# Egress allowlist for OpenWebUI (ANP backend — Auto Mode).
+#
+# Auto Mode equivalent of cilium-openwebui-allowlist.yaml. OpenWebUI only
+# needs DNS and the agent-orchestrator API: it runs with OFFLINE_MODE=true
+# (openwebui-deployment.yaml), so it doesn't download models or check for
+# updates.
+#
+# install.sh renders __COREDNS_IP__ (.10 of the cluster's Service CIDR).
+apiVersion: networking.k8s.aws/v1alpha1
+kind: ApplicationNetworkPolicy
+metadata:
+  name: openwebui-allowlist
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/tier: app
+    agent-sandbox/role: agent-with-tools
+spec:
+  podSelector:
+    matchLabels:
+      app: openwebui
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: __COREDNS_IP__/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: agent-orchestrator
+      ports:
+        - protocol: TCP
+          port: 8000

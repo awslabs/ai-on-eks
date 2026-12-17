@@ -8,70 +8,67 @@
 - [Prerequisites](#prerequisites)
 - [Quick Start](#quick-start)
 - [How it works](#how-it-works)
+- [Security boundaries](#security-boundaries)
 - [Adding a new tool](#adding-a-new-tool)
-- [Egress tiers](#egress-tiers)
 - [Conformance testing](#conformance-testing)
 - [Cleanup](#cleanup)
 - [Files in this directory](#files-in-this-directory)
 
 ## Overview
 
-This blueprint demonstrates the production-common pattern where a **long-lived agent process** invokes **ephemeral sandboxes per tool call** — the inverse of the [reference agent](../) where the agent *is* the sandbox.
+This blueprint demonstrates the production-common pattern where a **long-lived agent process** runs each **tool call in a fresh, isolated sandbox** — the inverse of the [reference agent](../) where the agent *is* the sandbox.
 
-In production agent platforms (Modal, E2B, Daytona, Anthropic Code Execution, OpenAI Agents SDK), the agent is a persistent process that spins up isolated execution environments on demand. This blueprint replicates that architecture on EKS using the same agent-sandbox CRDs from the reference blueprint.
+In production agent platforms (Modal, E2B, Daytona, Anthropic Code Execution, OpenAI Agents SDK), the agent is a persistent process that spins up isolated execution environments on demand. This blueprint builds that on EKS with the [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) controller and its official Python SDK.
 
-**OpenWebUI** provides the user-facing chat interface — a familiar UI for anyone who's worked with Ollama or local LLM deployments. The agent process receives messages from OpenWebUI, reasons with a model (Amazon Bedrock Claude), and invokes sandbox-backed tools when code execution or data analysis is needed.
+**OpenWebUI** provides the chat interface. The agent receives messages from OpenWebUI, reasons with Amazon Bedrock (Claude), and runs code in a sandbox when a question needs computation or data analysis.
 
 ## Architecture
 
 ```
-┌────────────────────────────────────────────────────────────────┐
-│ User browser                                                   │
-└────────────────┬───────────────────────────────────────────────┘
-                 │ HTTPS
-┌────────────────┴───────────────────────────────────────────────┐
-│ EKS cluster                                                    │
-│                                                                │
-│  ┌──────────────────┐     ┌────────────────────────────────┐   │
-│  │ OpenWebUI        │────▶│ Agent process                  │   │
-│  │ (unsandboxed)    │     │ (unsandboxed; long-lived)      │   │
-│  │ port 8080        │     │   - calls Bedrock Claude       │   │
-│  └──────────────────┘     │   - runs tool calls in sandboxes│  │
-│                           │     via the agent-sandbox SDK  │   │
-│                           └──┬─────────────────────────────┘   │
-│                              │                                 │
-│           ┌──────────────────┼─────────────────────┐           │
-│           ▼                  ▼                     ▼           │
-│    ┌──────────────┐   ┌──────────────┐    ┌──────────────┐    │
-│    │ Sandbox      │   │ Sandbox      │    │ Sandbox      │    │
-│    │ (code exec)  │   │ (data        │    │ (future)     │    │
-│    │ runtime:     │   │  analysis)   │    │              │    │
-│    │ gvisor/runc  │   │ gvisor/runc  │    │              │    │
-│    │ ephemeral    │   │ session-     │    │              │    │
-│    │              │   │ scoped       │    │              │    │
-│    └──────────────┘   └──────────────┘    └──────────────┘    │
-└────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│ Your machine: kubectl port-forward svc/openwebui 8080:8080       │
+└────────────────┬─────────────────────────────────────────────────┘
+                 │
+┌────────────────┴─────────────────────────────────────────────────┐
+│ EKS cluster — namespace agent-sandboxes                          │
+│                                                                  │
+│  ┌──────────────┐ :8000 ┌──────────────────────────┐  Bedrock    │
+│  │ OpenWebUI    │──────▶│ Agent orchestrator       │───────────▶ │
+│  │ (login)      │ only  │  agent-sandbox SDK       │             │
+│  └──────────────┘ path  └──┬───────────────────────┘             │
+│                            │ 1. SandboxClaim (Kubernetes API)    │
+│                            │ 2. files.write / commands.run       │
+│                            │    (sandboxd :8080/:9090, token)    │
+│                            ▼                                     │
+│            ┌───────────────────────────────────┐                 │
+│            │ SandboxWarmPool agent-with-tools-pool                │
+│            │  sandbox-python (gVisor or runc)  │──▶ PyPI only    │
+│            │  sandboxd · numpy/pandas/matplotlib│                │
+│            │  one fresh sandbox per tool call  │                 │
+│            └───────────────────────────────────┘                 │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
-The agent process and OpenWebUI run as normal unsandboxed pods. The sandboxes are the tools the agent invokes — each gets gVisor isolation (Standard EKS) or runc namespace isolation (Auto Mode) and the same FQDN egress controls from the [egress example](../egress/).
+The agent and OpenWebUI run as normal pods. The sandboxes run model-generated code, so they hold no credentials, use gVisor on Standard EKS (runc on EKS Auto Mode, where gVisor isn't available), and can only reach package registries.
 
 ## Components
 
 | Component | Role | Image |
 |-----------|------|-------|
-| OpenWebUI | User-facing chat interface | `ghcr.io/open-webui/open-webui:latest` |
-| Agent process | Tool orchestrator — receives chat, calls Bedrock, invokes sandboxes | `python:3.12-slim` (with agent code via ConfigMap) |
-| Code-execution sandbox | Ephemeral Python/shell execution environment | `python:3.12-slim` (base blueprint's shared [`sandbox-python`](../manifests/sandbox-python-runc.yaml) template) |
-| Data-analysis sandbox | Python sandbox that installs pandas/numpy/matplotlib on first use | `python:3.12-slim` (same shared `sandbox-python` template) |
+| OpenWebUI | Chat interface with login | `ghcr.io/open-webui/open-webui:v0.14.0` |
+| Agent orchestrator | Receives chat, calls Bedrock, runs tools through the agent-sandbox SDK | `python:3.12-slim` (agent code via ConfigMap) |
+| Tool sandboxes | Run `code_execute` and `data_analysis_execute` calls | `python:3.12-slim` + [sandboxd](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/packages/sandboxd/USER_GUIDE.md), from the base blueprint's shared [`sandbox-python`](../manifests/sandbox-python-runc.yaml) template |
 
-Both tool sandboxes run in the base blueprint's credential-free `sandbox-python-{runc,gvisor}` SandboxTemplate. This blueprint only adds the warm pools its tool calls check out from ([`manifests/sandbox-warm-pools.yaml`](manifests/sandbox-warm-pools.yaml)).
+Both tools use the shared `sandbox-python-{runc,gvisor}` template and one warm pool ([`manifests/sandbox-warm-pools.yaml`](manifests/sandbox-warm-pools.yaml)).
 
 ## Prerequisites
 
-- The [agent-sandbox infrastructure](../../../infra/agent-sandbox/) deployed.
-- The [egress example](../egress/) applied (provides FQDN enforcement + Bedrock IRSA role).
-- `kubectl` configured against the cluster.
-- `BEDROCK_ROLE_ARN` — the IAM role ARN with Bedrock invoke permissions (echoed by `egress/install.sh`).
+- The [agent-sandbox infrastructure](../../../infra/agent-sandbox/) deployed, with its platform manifests applied — the namespace, and on Standard EKS the gVisor RuntimeClass and NodePool. See [Apply the Platform Manifests](../../../infra/agent-sandbox/README.md#apply-the-platform-manifests).
+- The [egress example](../egress/) applied: `cd ../egress && ./install.sh`.
+- `kubectl`, the AWS CLI, `jq`, and `python3` on your machine.
+- Bedrock model access in your region for the model you use (default `us.anthropic.claude-sonnet-4-6`).
+
+`install.sh` checks the platform pieces first and stops with a pointer to the setup docs if any are missing.
 
 ## Quick Start
 
@@ -81,22 +78,22 @@ cd blueprints/agent-sandbox/agent-with-tools
 ```
 
 The installer:
-1. Auto-detects compute mode (Standard EKS vs. Auto Mode)
-2. Applies the base blueprint's shared `sandbox-python` template and this blueprint's warm pools for both tools (code-exec + data-analysis)
-3. Deploys the agent process with IRSA credentials
-4. Deploys OpenWebUI with the agent as its backend
-5. Applies egress policies scoped to each component's needs
+1. Detects the compute mode (Standard EKS → gVisor, Auto Mode → runc) and checks the prerequisites
+2. Creates an IAM role for the agent that trusts only its ServiceAccount (or uses `AGENT_ROLE_ARN` unchanged if you set it)
+3. Applies the network policies (see [Security boundaries](#security-boundaries))
+4. Creates the sandboxd token Secret, then applies the shared `sandbox-python` template and the warm pool
+5. Deploys the agent and OpenWebUI, and exits with an error if either doesn't roll out
 
-After install completes, reach the chat UI over a local port-forward. The
-OpenWebUI service is `ClusterIP` by design — it is not exposed publicly,
-because it proxies Bedrock and can drive code execution in the sandboxes.
+Then open the chat UI over a local port-forward. The OpenWebUI Service is `ClusterIP` by design — it isn't exposed publicly, because it proxies Bedrock and can run code in sandboxes.
 
 ```bash
-# Forward the UI to your machine
 kubectl -n agent-sandboxes port-forward svc/openwebui 8080:8080
-
-# Open http://localhost:8080, create the admin account (auth is on), and chat
+# Open http://localhost:8080, create the admin account, and chat
 ```
+
+Try one prompt per tool:
+- *"Use code execution to compute the SHA-256 of 'hello' and show the first 12 characters."*
+- *"Use data analysis to build a pandas DataFrame of x = 1..10 and y = x², and print the mean of y."*
 
 > Exposing the UI publicly is opt-in. If you need a shared endpoint, keep
 > `WEBUI_AUTH=true` and front it with an internal/source-ranged LoadBalancer or
@@ -107,76 +104,72 @@ kubectl -n agent-sandboxes port-forward svc/openwebui 8080:8080
 
 ### Tool-calling loop
 
-1. User sends a message via OpenWebUI
-2. OpenWebUI forwards to the agent's OpenAI-compatible API endpoint
-3. Agent calls Bedrock Claude with the message + tool definitions
-4. If Claude requests a tool call:
-   - **code_execute**: Agent creates/reuses a code-execution sandbox, writes the code into it and runs it, returns stdout/stderr
-   - **data_analysis_execute**: Agent creates/reuses a data-analysis sandbox, installs pandas/numpy/matplotlib on the first call in that sandbox (a minute or two), runs the snippet, returns stdout/stderr
-5. Agent returns the final response to OpenWebUI
+1. You send a message in OpenWebUI, which forwards it to the agent's OpenAI-compatible API.
+2. The agent calls Bedrock with the message and the two tool definitions.
+3. If the model requests a tool, the agent runs it in a fresh sandbox:
+   - **`code_execute`** runs Python or shell code.
+   - **`data_analysis_execute`** runs Python with numpy, pandas, and matplotlib already installed.
+4. The agent returns the tool output to the model, and the final answer to OpenWebUI.
 
 ### Talking to sandboxes: the agent-sandbox SDK
 
-The agent uses the official [agent-sandbox Python SDK](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client) (`k8s-agent-sandbox`) for every sandbox operation. The core of `agent/tools.py` is:
+The agent uses the official [agent-sandbox Python SDK](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client) (`k8s-agent-sandbox`). Every tool call in `agent/tools.py` does this:
 
 ```python
-client = SandboxClient(
-    connection_config=SandboxdInClusterConnectionConfig(
-        mode="in-cluster-pod-ip", auth_token=SecretStr(os.environ["SANDBOXD_TOKEN"])
-    ),
-    cleanup=True,
+sandbox = client.create_sandbox(
+    warmpool="agent-with-tools-pool", namespace="agent-sandboxes",
+    shutdown_after_seconds=600,
 )
-sandbox = client.create_sandbox(warmpool="sandbox-code-exec-gvisor-pool", namespace="agent-sandboxes")
-sandbox.files.write("run_code.py", code)
-result = sandbox.commands.run("python run_code.py", command_timeout=60)
+try:
+    sandbox.files.write("run_code.py", code)
+    result = sandbox.commands.run("python run_code.py", command_timeout=60)
+finally:
+    sandbox.terminate()
 ```
 
-`create_sandbox` checks a sandbox out of the warm pool through a SandboxClaim. `files.write` and `commands.run` go to [sandboxd](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/packages/sandboxd/USER_GUIDE.md), the runtime daemon the shared `sandbox-python` template runs inside each sandbox. The agent connects to the sandbox's pod IP directly, so it needs no `kubectl`, no `pods/exec` permission, and no port-forward. Its Role only covers SandboxClaims and Sandboxes.
+- `create_sandbox` checks a ready sandbox out of the warm pool through a SandboxClaim.
+- `files.write` and `commands.run` go to sandboxd inside the sandbox, over the pod network with a bearer token.
+- `terminate()` deletes the claim when the call finishes, and the warm pool replaces the sandbox. `shutdown_after_seconds` sets an expiry on the claim, so the controller deletes it even if the agent crashes first.
 
-Access to sandboxd is restricted two ways:
-- **Network:** the base blueprint's `sandbox-python-ingress` NetworkPolicy admits the sandboxd ports only from pods labeled `sandbox-python/client: "true"`, which the agent carries.
-- **Token:** sandboxd requires a bearer token. `install.sh` creates it in the `sandbox-python-auth` Secret. The agent gets the token, and the sandboxes get only its SHA-256 digest, so code running in a sandbox can't recover it.
+### Scope: stateless tools
 
-### Sandbox lifecycle
+Each call runs in a new sandbox, so variables, imports, and files don't carry over between calls. The tool descriptions tell the model to make each snippet self-contained. A kernel-backed tool that keeps interpreter state across calls (a persistent Jupyter kernel) is out of scope for this blueprint.
 
-- **Code-execution sandboxes** are created per conversation and reused for its tool calls. The SDK deletes the claims it created when the agent exits.
-- **Data-analysis sandboxes** reuse the same sandbox pod across tool calls within a session (avoiding repeated cold starts), but each call runs a fresh Python interpreter — variables and imports do **not** persist between calls, so each snippet must be self-contained. (A kernel-backed sandbox that preserves interpreter state across calls is a possible future enhancement.)
+The shared template's init container installs pinned numpy, pandas, and matplotlib while a sandbox waits in the pool, so data-analysis calls don't install anything at call time.
 
-Both sandbox types use the same security posture as the reference agent: `readOnlyRootFilesystem`, `runAsNonRoot`, `capabilities.drop: [ALL]`, writable workspace via emptyDir, FQDN egress allowlist.
+## Security boundaries
+
+| Boundary | How it's enforced |
+|---|---|
+| Who can call the agent | `manifests/agent-ingress.yaml`: only OpenWebUI pods can reach port 8000, so the OpenWebUI login can't be bypassed from another pod. |
+| Who can reach sandboxd | The base blueprint's `sandbox-python-ingress.yaml`: only pods labeled `sandbox-python/client: "true"` (the agent) can reach ports 8080/9090. sandboxd also requires the token from the `sandbox-python-auth` Secret; sandboxes hold only its SHA-256 digest. |
+| Credentials in sandboxes | None: no ServiceAccount token is mounted and no IAM role is bound. |
+| Agent permissions | IAM: Bedrock invoke only, via its own role. Kubernetes: SandboxClaims and Sandboxes in its namespace, no `pods/exec`. |
+| Agent egress | Bedrock and STS in the configured region, PyPI, the Kubernetes API, sandboxd. |
+| Sandbox egress | The egress example's `package-registries` allowlist only. Sandboxes don't carry `egress-tier: sandbox`, so the reference agent's Bedrock/STS allowlist doesn't apply to them. |
+| OpenWebUI egress | DNS and the agent only (`OFFLINE_MODE=true` stops model downloads and update checks). |
+
+Egress is enforced by Cilium on Standard EKS (`manifests/egress/cilium-*.yaml`) and by `ApplicationNetworkPolicy` on Auto Mode (`manifests/egress/anp-*.yaml`). On Auto Mode, `install.sh` renders the CoreDNS and Kubernetes API addresses from the cluster's Service CIDR, and the Bedrock and STS hostnames from the configured region in both modes.
 
 ## Adding a new tool
 
-To add a third tool (e.g., browser automation, shell access):
-
-1. **Add a warm pool** — add a `SandboxWarmPool` to `manifests/sandbox-warm-pools.yaml`. If plain Python is enough, point it at the shared `sandbox-python-__TIER__` template. If the tool needs a different image, add a new SandboxTemplate (copy [`../manifests/sandbox-python-runc.yaml`](../manifests/sandbox-python-runc.yaml) and its gVisor twin) and point the pool at that.
-2. **Add the tool definition** — edit `agent/tools.py` to add the tool's schema and an execution function that calls `_get_sandbox(...)` with the new pool and then `sandbox.commands.run(...)`
-3. **Update egress** — if the new tool needs FQDN access beyond package registries, apply another allowlist from [`../egress/manifests/allowlists/`](../egress/manifests/allowlists/) or add one to `manifests/egress/`
-
-The agent discovers tools from `tools.py` at startup. No other wiring needed.
-
-## Egress tiers
-
-This blueprint uses three egress tiers:
-
-| Component | Tier label | Allowed destinations |
-|-----------|-----------|---------------------|
-| Agent process | `egress-tier: agent` | Bedrock, STS, OpenWebUI (cluster-internal) |
-| Code-exec sandbox | `egress-tier: sandbox`, `allowlist: package-registries` | Package registries (PyPI, npm, Maven Central, Go proxy, crates.io, RubyGems) |
-| Data-analysis sandbox | `egress-tier: sandbox`, `allowlist: package-registries` | Same as code-exec |
-| OpenWebUI | `egress-tier: ui` | Agent (cluster-internal only) |
-
-The agent's egress is broader than the sandboxes' — it needs to reach Bedrock. The sandboxes only need package registries for dependency installation, and get them from the egress example's shared [`package-registries`](../egress/manifests/allowlists/) allowlist, which the `sandbox-python` template opts into with its `allowlist: package-registries` label. OpenWebUI only talks to the agent (no external egress).
+1. **Add the tool definition** — in `agent/tools.py`, add a schema and an `execute_*` function that calls `_run_in_sandbox(...)`, and register it in `TOOLS`. The agent discovers tools at startup.
+2. **New image or packages?** If the tool needs more than the shared template provides, add a SandboxTemplate (copy [`../manifests/sandbox-python-runc.yaml`](../manifests/sandbox-python-runc.yaml) and its gVisor twin) and a warm pool for it in `manifests/sandbox-warm-pools.yaml`.
+3. **More egress?** Apply another allowlist from [`../egress/manifests/allowlists/`](../egress/manifests/allowlists/) or add one to `manifests/egress/`.
 
 ## Conformance testing
 
 ```bash
-BEDROCK_ROLE_ARN=arn:aws:iam::<account>:role/<role> ./conformance.sh
+./conformance.sh
 ```
 
-The conformance test validates:
-1. User message → agent reasons → code-execution tool invoked → sandbox runs → output returned
-2. User message → agent invokes data-analysis tool → sandbox runs snippet → output returned
-3. Sandbox egress is restricted (non-allowlisted FQDN blocked)
+The test uses the same path as a user: a local port-forward to OpenWebUI, an OpenWebUI account, and chat requests through OpenWebUI's API. Prompts use values derived from a random nonce, so the model can't produce the expected output without running the tool. It checks that:
+1. `code_execute` ran: the agent logged a successful run with the expected output, the reply contains it, and the sandbox's claim was deleted.
+2. `data_analysis_execute` ran with pandas, checked the same way.
+3. A pod outside OpenWebUI can reach OpenWebUI but not the agent.
+4. From a sandbox, PyPI is reachable and example.com, Bedrock, and STS are blocked.
+
+The first run creates the OpenWebUI admin account and stores its credentials in the `agent-with-tools-conformance` Secret. Any setup failure fails the test.
 
 ## Cleanup
 
@@ -184,23 +177,23 @@ The conformance test validates:
 ./install.sh uninstall
 ```
 
-Removes all blueprint-specific resources (agent deployment, OpenWebUI, warm pools, sandbox claims, configmaps). Does not touch the platform infra or the egress example's policies, and leaves the shared `sandbox-python` templates and `package-registries` allowlist in place because other workloads may use them.
+Removes the agent, OpenWebUI, the warm pool and any claims, this blueprint's network policies, and the agent IAM role if `install.sh` created it. A role passed in with `AGENT_ROLE_ARN` is left alone. The shared `sandbox-python` templates, their ingress policy and token Secret, and the `package-registries` allowlist stay in place because other workloads may use them.
 
 ## Files in this directory
 
 | File / subdirectory | Purpose |
 |------|---------|
-| `install.sh` | Mode-aware installer (deploy/uninstall) |
-| `conformance.sh` | End-to-end conformance test |
-| `agent/agent_server.py` | Agent process — OpenAI-compatible API server with tool-calling loop |
-| `agent/tools.py` | Tool definitions and sandbox execution logic |
-| `agent/requirements.txt` | Python dependencies for the agent process |
-| `manifests/agent-deployment.yaml` | Agent Deployment + Service |
-| `manifests/openwebui-deployment.yaml` | OpenWebUI Deployment + Service + PVC |
-| `manifests/sandbox-warm-pools.yaml` | Warm pools for both tools (`__TIER__` rendered by `install.sh`), pointing at the base blueprint's shared `sandbox-python` template |
-| `manifests/egress/` | Egress policies for the agent and OpenWebUI (sandboxes use the base egress example's `package-registries` allowlist) |
+| `install.sh` | Mode-aware installer (install / uninstall) |
+| `conformance.sh` | End-to-end test through OpenWebUI |
+| `agent/agent_server.py` | Agent process — OpenAI-compatible API with the tool-calling loop |
+| `agent/tools.py` | Tool definitions; runs each call in a sandbox with the agent-sandbox SDK |
+| `agent/requirements.txt` | Python dependencies for the agent |
+| `manifests/agent-deployment.yaml` | Agent ServiceAccount, Role, Deployment, Service |
+| `manifests/agent-ingress.yaml` | Only OpenWebUI may reach the agent |
+| `manifests/openwebui-deployment.yaml` | OpenWebUI Deployment, Service, PVC |
+| `manifests/sandbox-warm-pools.yaml` | The warm pool both tools claim from (`__TIER__` rendered by `install.sh`) |
+| `manifests/egress/cilium-*.yaml` | Agent and OpenWebUI egress on Standard EKS |
+| `manifests/egress/anp-*.yaml` | Agent, OpenWebUI, and sandbox DNS egress on Auto Mode |
 | `README.md` | This file |
 
-Used from the base blueprint: [`../manifests/sandbox-python-runc.yaml`](../manifests/sandbox-python-runc.yaml), [`../manifests/sandbox-python-gvisor.yaml`](../manifests/sandbox-python-gvisor.yaml), and [`../egress/manifests/allowlists/{cilium,anp}/package-registries.yaml`](../egress/manifests/allowlists/).
-
-> SandboxClaims are rendered dynamically by `agent/tools.py` at tool-call time (they check out from the warm pools above), so there are no standalone claim manifests.
+Used from the base blueprint: [`../manifests/sandbox-python-{runc,gvisor}.yaml`](../manifests/), [`../manifests/sandbox-python-ingress.yaml`](../manifests/sandbox-python-ingress.yaml), [`../manifests/iam/bedrock-permissions.template.json`](../manifests/iam/bedrock-permissions.template.json), and [`../egress/manifests/allowlists/{cilium,anp}/package-registries.yaml`](../egress/manifests/allowlists/).

@@ -3,6 +3,8 @@
 # The agent needs Bedrock + STS (model calls), PyPI (it pip-installs its
 # own requirements at startup), the Kubernetes API (the sandbox SDK
 # manages SandboxClaims), and the sandboxd ports on sandbox pods.
+#
+# install.sh renders __REGION__ with the configured AWS region.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -12,12 +14,12 @@ metadata:
     agent-sandbox/tier: app
     agent-sandbox/role: agent-with-tools
 spec:
-  description: "FQDN allowlist for the agent-orchestrator — Bedrock + STS."
+  description: "Egress allowlist for the agent-orchestrator — Bedrock, STS, PyPI, Kubernetes API, sandboxd."
   endpointSelector:
     matchLabels:
       egress-tier: agent
   egress:
-    # DNS resolution
+    # DNS resolution, limited to the names below
     - toEndpoints:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: kube-system
@@ -28,49 +30,21 @@ spec:
               protocol: UDP
           rules:
             dns:
-              - matchPattern: "*.amazonaws.com"
+              - matchName: "bedrock-runtime.__REGION__.amazonaws.com"
+              - matchName: "sts.__REGION__.amazonaws.com"
               - matchName: "pypi.org"
-              - matchPattern: "*.pypi.org"
-              - matchPattern: "*.pythonhosted.org"
-              - matchPattern: "*.debian.org"
-              - matchPattern: "*.ubuntu.com"
-
-    # Pod Identity credential endpoint
-    - toCIDR:
-        - 169.254.170.23/32
-      toPorts:
-        - ports:
-            - port: "80"
-              protocol: TCP
-
-    # Bedrock runtime
+              - matchName: "files.pythonhosted.org"
+    # Bedrock runtime + regional STS (IRSA) in the configured region,
+    # and PyPI (agent requirements)
     - toFQDNs:
-        - matchPattern: "bedrock-runtime.*.amazonaws.com"
-      toPorts:
-        - ports:
-            - port: "443"
-              protocol: TCP
-
-    # STS (IRSA auth)
-    - toFQDNs:
-        - matchPattern: "sts.*.amazonaws.com"
-      toPorts:
-        - ports:
-            - port: "443"
-              protocol: TCP
-
-    # PyPI (agent requirements) + apt repos
-    - toFQDNs:
+        - matchName: "bedrock-runtime.__REGION__.amazonaws.com"
+        - matchName: "sts.__REGION__.amazonaws.com"
         - matchName: "pypi.org"
-        - matchPattern: "*.pypi.org"
-        - matchPattern: "*.pythonhosted.org"
-        - matchPattern: "*.debian.org"
-        - matchPattern: "*.ubuntu.com"
+        - matchName: "files.pythonhosted.org"
       toPorts:
         - ports:
             - port: "443"
               protocol: TCP
-
     # Kubernetes API server (the sandbox SDK manages SandboxClaims)
     - toEntities:
         - kube-apiserver
@@ -80,12 +54,10 @@ spec:
               protocol: TCP
             - port: "6443"
               protocol: TCP
-
-    # Cluster-internal: OpenWebUI, and sandboxd on sandbox pods
-    # (REST :8080, gRPC :9090)
+    # sandboxd on sandbox-python pods (REST :8080, gRPC :9090)
     - toEndpoints:
         - matchLabels:
-            k8s:io.kubernetes.pod.namespace: agent-sandboxes
+            agent-sandbox/role: python
       toPorts:
         - ports:
             - port: "8080"
