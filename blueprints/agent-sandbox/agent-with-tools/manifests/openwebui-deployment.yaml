@@ -2,7 +2,9 @@
 #
 # User-facing chat interface. Configured to use the agent-orchestrator
 # service as its OpenAI-compatible backend. No external egress needed —
-# OpenWebUI only talks to the agent service (cluster-internal).
+# OpenWebUI only talks to the agent service (cluster-internal), and
+# OFFLINE_MODE stops it downloading models or checking for updates.
+# The image is pinned so the documented flow stays reproducible.
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -43,7 +45,7 @@ spec:
     spec:
       containers:
         - name: openwebui
-          image: ghcr.io/open-webui/open-webui:latest
+          image: ghcr.io/open-webui/open-webui:v0.14.0
           imagePullPolicy: IfNotPresent
           env:
             # Point OpenWebUI at the agent-orchestrator service
@@ -71,6 +73,26 @@ spec:
               value: "false"
             - name: SAFE_MODE
               value: "true"
+            # No model downloads or update checks; the only egress is the agent.
+            - name: OFFLINE_MODE
+              value: "true"
+            # OpenWebUI sends its own background prompts (chat titles, tags,
+            # follow-up suggestions, search queries) to the selected model.
+            # Here that model is the agent, which offers tools on every
+            # request, so each background prompt could start sandboxes and
+            # run code. Only user messages should reach the agent.
+            - name: ENABLE_TITLE_GENERATION
+              value: "false"
+            - name: ENABLE_TAGS_GENERATION
+              value: "false"
+            - name: ENABLE_FOLLOW_UP_GENERATION
+              value: "false"
+            - name: ENABLE_SEARCH_QUERY_GENERATION
+              value: "false"
+            - name: ENABLE_RETRIEVAL_QUERY_GENERATION
+              value: "false"
+            - name: ENABLE_AUTOCOMPLETE_GENERATION
+              value: "false"
             # Authentication is ON. This UI proxies Bedrock and can drive code
             # execution in the sandboxes, so it must not be left open. On first
             # visit OpenWebUI prompts you to create an admin account; that

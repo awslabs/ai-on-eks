@@ -12,7 +12,7 @@ Environment variables:
   BEDROCK_MODEL_ID  — Claude model to use (default: Claude Sonnet 4.6)
   AWS_REGION        — AWS region for Bedrock (default: us-east-1)
   SANDBOX_NAMESPACE — namespace for sandbox pods (default: agent-sandboxes)
-  SANDBOX_TIER      — runtime tier: runc or gvisor (default: runc)
+  SANDBOX_POOL      — SandboxWarmPool the tools claim from (default: agent-with-tools-pool)
   AGENT_PORT        — port to listen on (default: 8000)
 """
 

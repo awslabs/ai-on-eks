@@ -7,6 +7,10 @@
 # agent's extras: no ServiceAccount token (no AWS or Kubernetes
 # credentials in the pod), no agent-script ConfigMap, no Bedrock env.
 #
+# Packages: an init container installs pinned numpy, pandas and
+# matplotlib into the workspace before the pod becomes Ready, so a
+# sandbox checked out of a warm pool can run data analysis right away.
+#
 # Runtime: sandboxd, the agent-sandbox runtime daemon, serving the SDK's
 # process API (gRPC :9090) and filesystem API (REST :8080). It uses the
 # "inject" topology from the sandboxd user guide: an init container copies
@@ -29,11 +33,14 @@
 #
 # Network: apply sandbox-python-ingress.yaml alongside this template. It
 # admits traffic to the sandboxd ports only from pods labeled
-# `sandbox-python/client: "true"`. Egress: pods carry
+# `sandbox-python/client: "true"`. Egress: pods carry only
 # `allowlist: package-registries`, which opts them into the egress
 # example's package-registries allowlist
-# (egress/manifests/allowlists/{cilium,anp}/package-registries.yaml) so
-# `pip install --user` works.
+# (egress/manifests/allowlists/{cilium,anp}/package-registries.yaml).
+# They deliberately do not carry `egress-tier: sandbox`, so the
+# reference agent's Bedrock/STS allowlist doesn't apply to them. On EKS
+# Auto Mode, also allow DNS to CoreDNS (the package-registries ANP has
+# no DNS rule); agent-with-tools/install.sh does this.
 #
 # Mode compatibility:
 #   - Standard EKS (Karpenter): yes
@@ -51,7 +58,6 @@ spec:
   podTemplate:
     metadata:
       labels:
-        egress-tier: sandbox
         agent-sandbox/tier: runc
         agent-sandbox/role: python
         allowlist: package-registries
@@ -82,6 +88,45 @@ spec:
           volumeMounts:
             - name: sandboxd-bin
               mountPath: /sandboxd-bin
+        # Pinned data-analysis packages, installed with --user into
+        # $HOME=/workspace (an emptyDir) because the root filesystem is
+        # read-only. Needs PyPI egress (package-registries allowlist).
+        - name: install-python-packages
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command:
+            - python
+            - -m
+            - pip
+            - install
+            - --no-cache-dir
+            - --disable-pip-version-check
+            - --user
+            - numpy==2.5.5
+            - pandas==3.1.2
+            - matplotlib==3.11.2
+          env:
+            - name: HOME
+              value: /workspace
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: python-runtime
           image: python:3.12-slim
@@ -95,6 +140,9 @@ spec:
             # point it at the emptyDir so `pip install --user` has a target.
             - name: HOME
               value: /workspace
+            # Headless matplotlib (no display in the sandbox).
+            - name: MPLBACKEND
+              value: Agg
             # Digest only. sandboxd passes its environment to every command,
             # and a digest reveals nothing about the token.
             - name: SANDBOXD_TOKEN_SHA256

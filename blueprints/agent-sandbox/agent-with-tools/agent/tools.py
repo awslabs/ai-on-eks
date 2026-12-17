@@ -6,6 +6,11 @@ through the agent-sandbox Python SDK (`k8s-agent-sandbox`): the SDK
 checks a sandbox out of a SandboxWarmPool, then talks to the sandboxd
 runtime inside it to write files and run commands.
 
+Every tool call gets its own sandbox: claim one, run the code, delete
+the claim. Nothing carries over between calls. Each claim also has an
+expiry (SANDBOX_TTL_SECONDS), so the controller deletes it even if the
+agent crashes before it can.
+
 The agent runs in the same cluster as the sandboxes, so it connects
 straight to each sandbox's pod IP (SandboxdInClusterConnectionConfig).
 The base blueprint's sandbox-python-ingress NetworkPolicy only admits
@@ -15,16 +20,16 @@ bearer token from the `sandbox-python-auth` Secret.
 Adding a new tool:
   1. Define a TOOL_SCHEMA dict (OpenAI function-calling format).
   2. Implement an execute_<tool_name>(args, session_id) function that
-     gets a sandbox with _get_sandbox(...) and returns the output string.
+     calls _run_in_sandbox(...) and returns the output string.
   3. Register it in the TOOLS dict at the bottom of this file.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shlex
-import threading
 from typing import Any
 
 from k8s_agent_sandbox import SandboxClient
@@ -34,62 +39,27 @@ from pydantic import SecretStr
 logger = logging.getLogger(__name__)
 
 NS = os.environ.get("SANDBOX_NAMESPACE", "agent-sandboxes")
-TIER = os.environ.get("SANDBOX_TIER", "runc")
 
-# Warm pools the tools check out from (manifests/sandbox-warm-pools.yaml).
-# Both pools reference the base blueprint's shared sandbox-python template.
-SANDBOX_POOL_CODE = os.environ.get("SANDBOX_POOL_CODE", f"sandbox-code-exec-{TIER}-pool")
-SANDBOX_POOL_DATA_ANALYSIS = os.environ.get(
-    "SANDBOX_POOL_DATA_ANALYSIS", f"sandbox-data-analysis-{TIER}-pool"
-)
+# The warm pool both tools check out from (manifests/sandbox-warm-pools.yaml).
+SANDBOX_POOL = os.environ.get("SANDBOX_POOL", "agent-with-tools-pool")
 
 # Labels on every SandboxClaim this agent creates. install.sh uninstall
 # and conformance.sh select claims by `agent-sandbox/managed-by`.
 CLAIM_LABELS = {"agent-sandbox/managed-by": "agent-with-tools"}
 
-# Libraries the data-analysis tool installs on first use in each sandbox
-# (the shared sandbox-python template ships plain Python).
-DATA_ANALYSIS_PACKAGES = ["numpy", "pandas", "matplotlib"]
-
 # Seconds a single code snippet may run before sandboxd kills it.
 COMMAND_TIMEOUT = 60
-# Seconds the first data-analysis call may spend installing libraries.
-INSTALL_TIMEOUT = 300
+# Upper bound on a claim's life. The agent deletes each claim as soon as
+# its call finishes; this expiry is the backstop if the agent dies first.
+SANDBOX_TTL_SECONDS = int(os.environ.get("SANDBOX_TTL_SECONDS", "600"))
 
-# One SDK client for the process. cleanup=True deletes the claims it
-# created when the agent exits.
+# One SDK client for the process.
 _client = SandboxClient(
     connection_config=SandboxdInClusterConnectionConfig(
         mode="in-cluster-pod-ip",
         auth_token=SecretStr(os.environ["SANDBOXD_TOKEN"]),
     ),
-    cleanup=True,
 )
-
-# One sandbox per (tool, conversation). Reusing it within a conversation
-# avoids a checkout per call. Each call still runs a fresh `python`
-# process, so interpreter state (variables, imports) does not carry over.
-_sandboxes: dict[tuple[str, str], Any] = {}
-_sandboxes_lock = threading.Lock()
-_ready_for_analysis: set[tuple[str, str]] = set()
-
-
-def _get_sandbox(tool: str, warmpool: str, session_id: str, role: str):
-    """Return this conversation's sandbox for `tool`, creating it if needed."""
-    key = (tool, session_id)
-    with _sandboxes_lock:
-        sandbox = _sandboxes.get(key)
-        if sandbox is not None and sandbox.is_active:
-            return sandbox
-        logger.info("Creating %s sandbox from warm pool %s", tool, warmpool)
-        sandbox = _client.create_sandbox(
-            warmpool=warmpool,
-            namespace=NS,
-            labels={**CLAIM_LABELS, "agent-sandbox/role": role},
-        )
-        _sandboxes[key] = sandbox
-        _ready_for_analysis.discard(key)
-        return sandbox
 
 
 def _format_result(result) -> str:
@@ -106,16 +76,39 @@ def _format_result(result) -> str:
     return "\n".join(parts) if parts else "(no output)"
 
 
-def _run_python(sandbox, filename: str, code: str, env: dict[str, str] | None = None) -> str:
-    """Write `code` into the sandbox workspace and run it with python."""
-    sandbox.files.write(filename, code)
-    result = sandbox.commands.run(
-        f"python {shlex.quote(filename)}",
-        timeout=COMMAND_TIMEOUT + 30,
-        command_timeout=COMMAND_TIMEOUT,
-        env=env,
+def _run_in_sandbox(tool: str, role: str, command: str, files: dict[str, str] | None = None) -> str:
+    """Claim a sandbox, run `command` in it, and delete the claim.
+
+    `files` maps workspace-relative paths to contents, written before the
+    command runs. Logs one structured `TOOL_EXEC` line per call (tool,
+    claim, exit code) so operators and conformance.sh can see what ran.
+    """
+    sandbox = _client.create_sandbox(
+        warmpool=SANDBOX_POOL,
+        namespace=NS,
+        labels={**CLAIM_LABELS, "agent-sandbox/role": role},
+        shutdown_after_seconds=SANDBOX_TTL_SECONDS,
     )
-    return _format_result(result)
+    claim = sandbox.claim_name
+    try:
+        for path, content in (files or {}).items():
+            sandbox.files.write(path, content)
+        result = sandbox.commands.run(
+            command, timeout=COMMAND_TIMEOUT + 30, command_timeout=COMMAND_TIMEOUT
+        )
+        logger.info(
+            "TOOL_EXEC %s",
+            json.dumps({
+                "tool": tool,
+                "claim": claim,
+                "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
+                "stdout_tail": result.stdout.strip()[-200:],
+            }),
+        )
+        return _format_result(result)
+    finally:
+        sandbox.terminate()
 
 
 # ---------------------------------------------------------------------------
@@ -129,9 +122,10 @@ CODE_EXEC_SCHEMA = {
         "description": (
             "Execute Python or shell code in an isolated sandbox environment. "
             "The sandbox has Python 3.12 with pip available. Code runs in a "
-            "secure gVisor-isolated container with restricted network access "
+            "secure, isolated container with restricted network access "
             "(only package registries such as PyPI are reachable, for package "
-            "installs). Use this for "
+            "installs). Each call runs in a fresh sandbox, so files and "
+            "installed packages do not carry over between calls. Use this for "
             "computations, data processing, file manipulation, or running scripts."
         ),
         "parameters": {
@@ -155,17 +149,13 @@ CODE_EXEC_SCHEMA = {
 
 
 def execute_code(args: dict[str, Any], session_id: str) -> str:
-    """Run Python or shell code in this conversation's code-exec sandbox."""
+    """Run Python or shell code in a fresh sandbox."""
     code = args.get("code", "")
-    language = args.get("language", "python")
-    sandbox = _get_sandbox("code_execute", SANDBOX_POOL_CODE, session_id, "code-exec")
-
-    if language == "shell":
-        result = sandbox.commands.run(
-            code, timeout=COMMAND_TIMEOUT + 30, command_timeout=COMMAND_TIMEOUT
-        )
-        return _format_result(result)
-    return _run_python(sandbox, "run_code.py", code)
+    if args.get("language", "python") == "shell":
+        return _run_in_sandbox("code_execute", "code-exec", code)
+    return _run_in_sandbox(
+        "code_execute", "code-exec", "python run_code.py", files={"run_code.py": code}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -177,14 +167,12 @@ DATA_ANALYSIS_SCHEMA = {
     "function": {
         "name": "data_analysis_execute",
         "description": (
-            "Execute Python code in a data-analysis sandbox with common data "
-            "science libraries available (numpy, pandas, matplotlib). Use this "
-            "for data analysis, computation, and plotting. The first call in a "
-            "conversation installs the libraries and can take a minute or two. "
-            "Each call runs "
-            "independently — variables and imports do NOT carry over between "
-            "calls, so include everything a snippet needs (imports, data setup) "
-            "in the same call."
+            "Execute Python code in a data-analysis sandbox with numpy, pandas, "
+            "and matplotlib preinstalled. Use this for data analysis, "
+            "computation, and plotting. Each call runs in a fresh sandbox — "
+            "variables, imports, and files do NOT carry over between calls, so "
+            "include everything a snippet needs (imports, data setup) in the "
+            "same call."
         ),
         "parameters": {
             "type": "object",
@@ -200,51 +188,18 @@ DATA_ANALYSIS_SCHEMA = {
 }
 
 
-def _ensure_data_analysis_libraries(sandbox, key: tuple[str, str]) -> str | None:
-    """Install the data-analysis libraries in a sandbox if they're missing.
-
-    pip installs with --user into $HOME=/workspace (an emptyDir), because
-    the root filesystem is read-only. Requires egress to PyPI, which the
-    package-registries allowlist provides. Returns an error string on
-    failure, or None on success.
-    """
-    if key in _ready_for_analysis:
-        return None
-    imports = ", ".join(DATA_ANALYSIS_PACKAGES)
-    check = sandbox.commands.run(f"python -c {shlex.quote('import ' + imports)}", timeout=60)
-    if check.exit_code != 0:
-        logger.info("Installing data-analysis libraries: %s", imports)
-        install = sandbox.commands.run(
-            "python -m pip install --no-cache-dir --disable-pip-version-check --user "
-            + " ".join(DATA_ANALYSIS_PACKAGES),
-            timeout=INSTALL_TIMEOUT + 30,
-            command_timeout=INSTALL_TIMEOUT,
-        )
-        if install.exit_code != 0:
-            return (
-                f"ERROR: Failed to install data-analysis libraries ({imports}): "
-                f"{install.stderr.strip()[-2000:]}"
-            )
-    _ready_for_analysis.add(key)
-    return None
-
-
 def execute_data_analysis(args: dict[str, Any], session_id: str) -> str:
-    """Run Python code in this conversation's data-analysis sandbox.
+    """Run a self-contained data-analysis snippet in a fresh sandbox.
 
-    The sandbox is reused across calls in a conversation, but each call
-    runs a fresh Python interpreter, so variables, imports, and dataframes
-    do NOT persist between calls. Each snippet must be self-contained.
+    The shared sandbox-python template preinstalls pinned numpy, pandas,
+    and matplotlib, so the snippet runs without a pip install.
     """
-    key = ("data_analysis_execute", session_id)
-    sandbox = _get_sandbox(
-        "data_analysis_execute", SANDBOX_POOL_DATA_ANALYSIS, session_id, "data-analysis"
+    return _run_in_sandbox(
+        "data_analysis_execute",
+        "data-analysis",
+        f"python {shlex.quote('analysis_cell.py')}",
+        files={"analysis_cell.py": args.get("code", "")},
     )
-    install_error = _ensure_data_analysis_libraries(sandbox, key)
-    if install_error:
-        return install_error
-    # MPLBACKEND=Agg: headless matplotlib (no display in the sandbox).
-    return _run_python(sandbox, "analysis_cell.py", args.get("code", ""), env={"MPLBACKEND": "Agg"})
 
 
 # ---------------------------------------------------------------------------

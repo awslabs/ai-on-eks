@@ -1,42 +1,26 @@
-# SandboxWarmPools for the agent-with-tools tools.
+# SandboxWarmPool for the agent-with-tools tools.
 #
-# Both tools run in the shared, credential-free Python sandbox from the
-# base blueprint (../../manifests/sandbox-python-{runc,gvisor}.yaml). This
-# blueprint only adds the pools its tool calls check out from.
-#
-# __TIER__ is rendered at apply time by install.sh:
+# Both tools (code_execute and data_analysis_execute) run in the shared,
+# credential-free Python sandbox from the base blueprint
+# (../../manifests/sandbox-python-{runc,gvisor}.yaml), so they share one
+# pool. install.sh renders __TIER__ for the cluster's runtime:
 #   - Standard EKS → gvisor
 #   - EKS Auto Mode → runc
 #
-# replicas: 1 keeps one sandbox pre-warmed per tool, so a tool call binds
-# in seconds instead of paying pod cold-start — the latency profile this
-# per-tool-call pattern wants. Set replicas: 0 to trade that latency back
-# for zero idle cost (claims then cold-start from the template on demand).
+# Each tool call checks out a sandbox, runs, and deletes its claim, so
+# the pool hands out a fresh sandbox every call. replicas: 2 keeps a
+# spare ready while the pool replaces the one just used (a new sandbox
+# takes about a minute to become Ready: pod start plus the pinned
+# package install). Set replicas: 0 for zero idle cost; calls then wait
+# for a cold start.
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxWarmPool
 metadata:
-  name: sandbox-code-exec-__TIER__-pool
+  name: agent-with-tools-pool
   namespace: agent-sandboxes
   labels:
-    agent-sandbox/role: code-exec
     agent-sandbox/managed-by: agent-with-tools
 spec:
-  replicas: 1
-  sandboxTemplateRef:
-    name: sandbox-python-__TIER__
----
-# The data-analysis tool installs numpy/pandas/matplotlib on its first
-# call in each sandbox (see execute_data_analysis in agent/tools.py), so
-# it uses the same plain template as code execution.
-apiVersion: extensions.agents.x-k8s.io/v1beta1
-kind: SandboxWarmPool
-metadata:
-  name: sandbox-data-analysis-__TIER__-pool
-  namespace: agent-sandboxes
-  labels:
-    agent-sandbox/role: data-analysis
-    agent-sandbox/managed-by: agent-with-tools
-spec:
-  replicas: 1
+  replicas: 2
   sandboxTemplateRef:
     name: sandbox-python-__TIER__

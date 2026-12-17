@@ -1,38 +1,51 @@
 #!/bin/bash
 # Agent-with-Tools blueprint — mode-aware install.
 #
-# Deploys the full "sandbox as a tool" stack:
-#   - Platform prerequisites (namespace, RuntimeClass, gVisor NodePool)
-#   - Shared Python SandboxTemplate from the base blueprint
-#     (../manifests/sandbox-python-<tier>.yaml) + this blueprint's
-#     per-tool warm pools (code-exec + data-analysis, tier-appropriate)
-#   - Agent orchestrator (unsandboxed, with Bedrock IRSA)
+# Deploys the "sandbox as a tool" workload on top of the agent-sandbox
+# platform:
+#   - The base blueprint's shared Python SandboxTemplate
+#     (../manifests/sandbox-python-<tier>.yaml), its ingress policy and
+#     sandboxd auth Secret, and one warm pool for both tools
+#   - A Bedrock IAM role for the agent (unless you supply one)
+#   - Agent orchestrator (unsandboxed; reached only from OpenWebUI)
 #   - OpenWebUI (unsandboxed, user-facing chat UI)
-#   - Egress policies (mode-aware: Cilium or ANP)
+#   - Egress policies (mode-aware: Cilium on Standard EKS, ANP on Auto Mode)
 #
-# Prerequisites:
-#   - infra/agent-sandbox provisioned (EKS cluster + Karpenter + controller)
-#   - egress example applied (provides base enforcement + Bedrock IRSA role):
-#       cd ../egress && ./install.sh
+# Prerequisites (checked before anything is installed):
+#   - infra/agent-sandbox deployed, with its platform manifests applied
+#     (namespace; on Standard EKS also the gVisor RuntimeClass + NodePool).
+#     See infra/agent-sandbox/README.md, "Apply the Platform Manifests".
+#   - The egress example applied: cd ../egress && ./install.sh
 #   - kubectl configured against the cluster
 #
 # Usage:
 #   cd blueprints/agent-sandbox/agent-with-tools
-#   ./install.sh                    # Full deploy (auto-resolves BEDROCK_ROLE_ARN)
+#   ./install.sh                    # Full deploy
 #   ./install.sh uninstall          # Remove all blueprint resources
+#
+# Environment:
+#   BEDROCK_MODEL_ID  Bedrock model or inference profile (default below)
+#   AGENT_ROLE_ARN    Use this existing IAM role for the agent instead of
+#                     creating one. It must trust
+#                     system:serviceaccount:agent-sandboxes:agent-orchestrator-sa
+#                     and allow bedrock:InvokeModel. It is never modified.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INFRA_DIR="$(cd "$SCRIPT_DIR/../../../infra/agent-sandbox" && pwd)"
 MANIFEST_DIR="$SCRIPT_DIR/manifests"
-# Shared pieces from the base agent-sandbox blueprint: the plain Python
-# SandboxTemplate and the egress example's opt-in allowlists.
+# Shared pieces from the base agent-sandbox blueprint: the Python
+# SandboxTemplate, the Bedrock permission template, and the egress
+# example's opt-in allowlists.
 BASE_MANIFEST_DIR="$(cd "$SCRIPT_DIR/../manifests" && pwd)"
 BASE_ALLOWLIST_DIR="$(cd "$SCRIPT_DIR/../egress/manifests/allowlists" && pwd)"
 AGENT_DIR="$SCRIPT_DIR/agent"
 NS="agent-sandboxes"
 PHASE="${1:-install}"
+
+PLATFORM_DOCS="infra/agent-sandbox/README.md#apply-the-platform-manifests"
+EGRESS_DOCS="blueprints/agent-sandbox/egress/README.md"
 
 # Configurable defaults
 BEDROCK_MODEL_ID="${BEDROCK_MODEL_ID:-us.anthropic.claude-sonnet-4-6}"
@@ -56,6 +69,12 @@ else
 fi
 CLUSTER_NAME="${CLUSTER_NAME:-agent-sandbox}"
 
+# IAM role this blueprint creates for the agent when AGENT_ROLE_ARN is
+# unset. Tagged so uninstall only ever deletes a role it created.
+AGENT_ROLE_NAME="${CLUSTER_NAME}-agent-with-tools-bedrock"
+ROLE_TAG_KEY="agent-sandbox/created-by"
+ROLE_TAG_VALUE="agent-with-tools"
+
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -78,114 +97,110 @@ detect_compute_mode() {
         fi
         if [ "$attempt" -lt 3 ]; then sleep 2; fi
     done
-    fail "Could not determine cluster compute mode after 3 attempts."
+    fail "Could not determine compute mode for cluster $CLUSTER_NAME in $REGION."
 }
 
 require_prereqs() {
     log "Checking prerequisites..."
+    [[ "$REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || fail "Not an AWS region: $REGION"
     kubectl cluster-info >/dev/null 2>&1 \
         || fail "kubectl cannot reach the cluster"
-    kubectl -n agent-sandbox-system get deployment agent-sandbox-controller >/dev/null 2>&1 \
-        || fail "agent-sandbox controller missing — run infra/agent-sandbox/install.sh first"
+    kubectl get deployment -n agent-sandbox-system agent-sandbox-controller >/dev/null 2>&1 \
+        || fail "agent-sandbox controller missing — deploy infra/agent-sandbox first (infra/agent-sandbox/install.sh)."
+    kubectl get crd sandboxwarmpools.extensions.agents.x-k8s.io >/dev/null 2>&1 \
+        || fail "agent-sandbox CRDs missing — the controller install did not complete."
+    kubectl get ns "$NS" >/dev/null 2>&1 \
+        || fail "Namespace $NS missing — apply the platform manifests first. See $PLATFORM_DOCS."
 
-    if [ -z "${BEDROCK_ROLE_ARN:-}" ]; then
-        local default_role="${CLUSTER_NAME}-bedrock-irsa"
-        BEDROCK_ROLE_ARN=$(aws iam get-role --role-name "$default_role" \
-            --query 'Role.Arn' --output text 2>/dev/null || echo "")
-        if [ -z "$BEDROCK_ROLE_ARN" ]; then
-            fail "BEDROCK_ROLE_ARN not set and default role '$default_role' not found. Run ../egress/install.sh first or export BEDROCK_ROLE_ARN."
-        fi
-        log "Resolved BEDROCK_ROLE_ARN from default: $BEDROCK_ROLE_ARN"
-    fi
-}
-
-ensure_platform_manifests() {
-    # Ensure the namespace exists
-    if ! kubectl get ns "$NS" >/dev/null 2>&1; then
-        log "Creating namespace $NS..."
-        kubectl apply -f "$INFRA_DIR/manifests/namespace.yaml"
-    fi
-
-    # For Standard EKS: ensure gVisor RuntimeClass + NodePool exist
     if [ "$COMPUTE_MODE" = "standard" ]; then
-        if ! kubectl get runtimeclass gvisor >/dev/null 2>&1; then
-            log "Applying gVisor RuntimeClass..."
-            kubectl apply -f "$INFRA_DIR/manifests/runtimeclass-gvisor.yaml"
-        fi
-
-        if ! kubectl get nodepool agent-sandbox-gvisor >/dev/null 2>&1; then
-            log "Applying gVisor Karpenter NodePool..."
-            local karpenter_role
-            karpenter_role=$(kubectl get ec2nodeclass m6i-cpu -o jsonpath='{.spec.role}' 2>/dev/null || echo "")
-            if [ -z "$karpenter_role" ]; then
-                log "WARNING: Could not resolve Karpenter node role — gVisor NodePool not applied."
-                log "         Apply manually: sed -e 's|__CLUSTER_NAME__|$CLUSTER_NAME|g' -e 's|__KARPENTER_NODE_ROLE__|<role>|g' $INFRA_DIR/manifests/karpenter-nodepool-gvisor.yaml | kubectl apply -f -"
-            else
-                sed -e "s|__CLUSTER_NAME__|$CLUSTER_NAME|g" \
-                    -e "s|__KARPENTER_NODE_ROLE__|$karpenter_role|g" \
-                    "$INFRA_DIR/manifests/karpenter-nodepool-gvisor.yaml" \
-                    | kubectl apply -f -
-            fi
-        fi
+        kubectl get runtimeclass gvisor >/dev/null 2>&1 \
+            || fail "RuntimeClass gvisor missing — apply runtimeclass-gvisor.yaml. See $PLATFORM_DOCS."
+        kubectl get nodepool agent-sandbox-gvisor >/dev/null 2>&1 \
+            || fail "NodePool agent-sandbox-gvisor missing — apply karpenter-nodepool-gvisor.yaml. See $PLATFORM_DOCS."
+        kubectl get ciliumclusterwidenetworkpolicy admin-block-imds >/dev/null 2>&1 \
+            || fail "Egress example not applied (CiliumClusterwideNetworkPolicy admin-block-imds missing). See $EGRESS_DOCS."
+    else
+        local npc
+        npc=$(kubectl -n kube-system get configmap amazon-vpc-cni \
+            -o jsonpath='{.data.enable-network-policy-controller}' 2>/dev/null || echo "")
+        [ "$npc" = "true" ] \
+            || fail "Network Policy Controller not enabled — apply the egress example. See $EGRESS_DOCS."
     fi
 }
 
-ensure_irsa_trust_policy() {
-    # Ensure agent-orchestrator-sa is in the IRSA trust policy
-    local role_name
-    role_name=$(echo "$BEDROCK_ROLE_ARN" | awk -F'/' '{print $NF}')
-    local current_trust
-    current_trust=$(aws iam get-role --role-name "$role_name" \
-        --query 'Role.AssumeRolePolicyDocument' --output json 2>/dev/null || echo "")
-
-    if echo "$current_trust" | grep -q "agent-orchestrator-sa"; then
-        log "IRSA trust policy already includes agent-orchestrator-sa."
+ensure_agent_role() {
+    # The agent gets its own Bedrock role so this blueprint never edits
+    # the egress example's shared role. A caller-supplied role is used
+    # as-is.
+    if [ -n "${AGENT_ROLE_ARN:-}" ]; then
+        log "Using caller-supplied agent role: $AGENT_ROLE_ARN (not modified)."
         return 0
     fi
-
-    log "Updating IRSA trust policy to include agent-orchestrator-sa..."
-    local oidc_issuer oidc_id account_id
-    oidc_issuer=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" \
-        --query 'cluster.identity.oidc.issuer' --output text)
-    oidc_id=$(echo "$oidc_issuer" | awk -F'/' '{print $NF}')
+    local account_id oidc_id trust perms
     account_id=$(aws sts get-caller-identity --query Account --output text)
+    oidc_id=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" \
+        --query 'cluster.identity.oidc.issuer' --output text | awk -F'/' '{print $NF}')
+    local issuer="oidc.eks.${REGION}.amazonaws.com/id/${oidc_id}"
+    aws iam get-open-id-connect-provider \
+        --open-id-connect-provider-arn "arn:aws:iam::${account_id}:oidc-provider/${issuer}" >/dev/null 2>&1 \
+        || fail "IAM OIDC provider for the cluster is missing — the infra/agent-sandbox install creates it."
 
-    local trust_policy
-    trust_policy=$(cat <<EOF
+    trust=$(mktemp -t awt-trust.XXXXXX.json)
+    perms=$(mktemp -t awt-perms.XXXXXX.json)
+    # Clear the trap as it fires, so it doesn't run on later returns.
+    trap 'rm -f "$trust" "$perms"; trap - RETURN' RETURN
+    cat > "$trust" <<EOF
 {
   "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": {
-        "Federated": "arn:aws:iam::${account_id}:oidc-provider/oidc.eks.${REGION}.amazonaws.com/id/${oidc_id}"
-      },
-      "Action": "sts:AssumeRoleWithWebIdentity",
-      "Condition": {
-        "StringEquals": {
-          "oidc.eks.${REGION}.amazonaws.com/id/${oidc_id}:sub": [
-            "system:serviceaccount:agent-sandboxes:sandbox-agent-sa",
-            "system:serviceaccount:agent-sandboxes:composed-sandbox",
-            "system:serviceaccount:agent-sandboxes:agent-orchestrator-sa"
-          ],
-          "oidc.eks.${REGION}.amazonaws.com/id/${oidc_id}:aud": "sts.amazonaws.com"
-        }
-      }
-    }
-  ]
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"Federated": "arn:aws:iam::${account_id}:oidc-provider/${issuer}"},
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {"StringEquals": {
+      "${issuer}:sub": "system:serviceaccount:${NS}:agent-orchestrator-sa",
+      "${issuer}:aud": "sts.amazonaws.com"
+    }}
+  }]
 }
 EOF
-)
-    echo "$trust_policy" > /tmp/agent-with-tools-trust.json
-    aws iam update-assume-role-policy --role-name "$role_name" \
-        --policy-document file:///tmp/agent-with-tools-trust.json
-    rm -f /tmp/agent-with-tools-trust.json
-    log "IRSA trust policy updated."
+    jq 'del(.Comment)' "$BASE_MANIFEST_DIR/iam/bedrock-permissions.template.json" \
+        | sed -e "s|<ACCOUNT_ID>|$account_id|g" > "$perms"
+
+    if aws iam get-role --role-name "$AGENT_ROLE_NAME" >/dev/null 2>&1; then
+        local tag
+        tag=$(aws iam list-role-tags --role-name "$AGENT_ROLE_NAME" \
+            --query "Tags[?Key=='$ROLE_TAG_KEY'].Value" --output text)
+        [ "$tag" = "$ROLE_TAG_VALUE" ] \
+            || fail "IAM role $AGENT_ROLE_NAME exists but was not created by this blueprint. Set AGENT_ROLE_ARN to use it."
+        log "Updating agent IAM role $AGENT_ROLE_NAME (trust follows the current OIDC provider)..."
+        aws iam update-assume-role-policy --role-name "$AGENT_ROLE_NAME" \
+            --policy-document "file://$trust" >/dev/null
+    else
+        log "Creating agent IAM role $AGENT_ROLE_NAME..."
+        aws iam create-role --role-name "$AGENT_ROLE_NAME" \
+            --assume-role-policy-document "file://$trust" \
+            --description "agent-with-tools orchestrator - Bedrock invoke (IRSA)" \
+            --tags "Key=$ROLE_TAG_KEY,Value=$ROLE_TAG_VALUE" >/dev/null
+    fi
+    aws iam put-role-policy --role-name "$AGENT_ROLE_NAME" \
+        --policy-name BedrockInvoke --policy-document "file://$perms"
+    AGENT_ROLE_ARN="arn:aws:iam::${account_id}:role/${AGENT_ROLE_NAME}"
 }
 
-render_warm_pools() {
-    # $1 = tier (runc | gvisor)
-    sed -e "s|__TIER__|$1|g" "$MANIFEST_DIR/sandbox-warm-pools.yaml"
+delete_agent_role() {
+    if ! aws iam get-role --role-name "$AGENT_ROLE_NAME" >/dev/null 2>&1; then
+        return 0
+    fi
+    local tag
+    tag=$(aws iam list-role-tags --role-name "$AGENT_ROLE_NAME" \
+        --query "Tags[?Key=='$ROLE_TAG_KEY'].Value" --output text 2>/dev/null || echo "")
+    if [ "$tag" != "$ROLE_TAG_VALUE" ]; then
+        log "Leaving IAM role $AGENT_ROLE_NAME in place (not created by this blueprint)."
+        return 0
+    fi
+    log "Deleting agent IAM role $AGENT_ROLE_NAME..."
+    aws iam delete-role-policy --role-name "$AGENT_ROLE_NAME" --policy-name BedrockInvoke 2>/dev/null || true
+    aws iam delete-role --role-name "$AGENT_ROLE_NAME"
 }
 
 ensure_sandbox_auth_secret() {
@@ -205,45 +220,65 @@ ensure_sandbox_auth_secret() {
         --from-literal=token-sha256="$digest" >/dev/null
 }
 
-apply_sandbox_templates() {
-    ensure_sandbox_auth_secret
-    log "Applying sandbox-python ingress policy (sandboxd ports: agent only)..."
-    kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-ingress.yaml"
-    log "Applying shared Python SandboxTemplate + tool warm pools (tier: $SANDBOX_TIER)..."
-    kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-${SANDBOX_TIER}.yaml"
-    render_warm_pools "$SANDBOX_TIER" | kubectl apply -f -
-
-    # On Standard EKS, also apply runc variants as fallback
-    if [ "$COMPUTE_MODE" = "standard" ]; then
-        kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-runc.yaml"
-        render_warm_pools runc | kubectl apply -f -
-    fi
-}
-
-render_anp_agent_allowlist() {
-    # The Auto Mode agent policy allows CoreDNS and the Kubernetes API by
-    # IP: the .10 and .1 addresses of the cluster's Service CIDR.
+render() {
+    # Render a manifest's cluster-specific placeholders.
+    #   __REGION__              configured AWS region (Bedrock + STS hostnames)
+    #   __TIER__                sandbox runtime tier (runc | gvisor)
+    #   __COREDNS_IP__          CoreDNS address (.10 of the Service CIDR)
+    #   __KUBERNETES_SVC_IP__   Kubernetes API Service address (.1)
     local cidr coredns_ip api_ip
     cidr=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" \
         --query 'cluster.kubernetesNetworkConfig.serviceIpv4Cidr' --output text)
     coredns_ip=$(python3 -c "import ipaddress,sys; print(ipaddress.ip_network(sys.argv[1])[10])" "$cidr")
     api_ip=$(python3 -c "import ipaddress,sys; print(ipaddress.ip_network(sys.argv[1])[1])" "$cidr")
-    sed -e "s|__COREDNS_IP__|$coredns_ip|g" -e "s|__KUBERNETES_SVC_IP__|$api_ip|g" \
-        "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml"
+    sed -e "s|__REGION__|$REGION|g" \
+        -e "s|__TIER__|${SANDBOX_TIER:-runc}|g" \
+        -e "s|__COREDNS_IP__|$coredns_ip|g" \
+        -e "s|__KUBERNETES_SVC_IP__|$api_ip|g" \
+        "$1"
 }
 
-apply_egress_policies() {
-    log "Applying egress policies ($COMPUTE_MODE mode)..."
-    # Sandboxes use the base egress example's package-registries allowlist.
-    # The shared sandbox-python template labels its pods
-    # `allowlist: package-registries`, which this policy selects.
+apply_network_policies() {
+    log "Applying network policies ($COMPUTE_MODE mode)..."
+    # Ingress: only OpenWebUI may call the orchestrator, and only the
+    # orchestrator may reach sandboxd. Standard NetworkPolicies, enforced
+    # by Cilium and by the Auto Mode network policy controller.
+    kubectl apply -f "$MANIFEST_DIR/agent-ingress.yaml"
+    kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-ingress.yaml"
+
+    # Egress. Sandboxes use the base egress example's package-registries
+    # allowlist (the sandbox-python template labels its pods
+    # `allowlist: package-registries`).
     if [ "$COMPUTE_MODE" = "automode" ]; then
-        render_anp_agent_allowlist | kubectl apply -f -
+        render "$MANIFEST_DIR/egress/anp-agent-allowlist.yaml" | kubectl apply -f -
+        render "$MANIFEST_DIR/egress/anp-openwebui-allowlist.yaml" | kubectl apply -f -
+        # The package-registries ANP has no DNS rule; sandboxes need one.
+        render "$MANIFEST_DIR/egress/anp-sandbox-dns.yaml" | kubectl apply -f -
         kubectl apply -f "$BASE_ALLOWLIST_DIR/anp/package-registries.yaml"
     else
-        kubectl apply -f "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml"
-        kubectl apply -f "$BASE_ALLOWLIST_DIR/cilium/package-registries.yaml"
+        render "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml" | kubectl apply -f -
         kubectl apply -f "$MANIFEST_DIR/egress/cilium-openwebui-allowlist.yaml"
+        kubectl apply -f "$BASE_ALLOWLIST_DIR/cilium/package-registries.yaml"
+    fi
+}
+
+apply_sandbox_templates() {
+    ensure_sandbox_auth_secret
+    log "Applying shared sandbox-python template + warm pool (tier: $SANDBOX_TIER)..."
+    kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-${SANDBOX_TIER}.yaml"
+    render "$MANIFEST_DIR/sandbox-warm-pools.yaml" | kubectl apply -f -
+}
+
+rollout_or_fail() {
+    # $1 = deployment, $2 = container for logs
+    local deploy="$1" container="$2"
+    if ! kubectl -n "$NS" rollout status "deployment/$deploy" --timeout=300s; then
+        echo "" >&2
+        echo "Diagnostics for deployment/$deploy:" >&2
+        kubectl -n "$NS" get pods -l "app=$deploy" -o wide >&2 || true
+        kubectl -n "$NS" describe pods -l "app=$deploy" 2>/dev/null | tail -25 >&2 || true
+        kubectl -n "$NS" logs "deployment/$deploy" -c "$container" --tail=40 >&2 || true
+        fail "deployment/$deploy did not become ready within 5 minutes."
     fi
 }
 
@@ -253,7 +288,6 @@ deploy_agent() {
     # Apply the deployment manifest first (creates SA, Role, RoleBinding, Service)
     sed -e "s|__AWS_REGION__|$REGION|g" \
         -e "s|__BEDROCK_MODEL_ID__|$BEDROCK_MODEL_ID|g" \
-        -e "s|__SANDBOX_TIER__|$SANDBOX_TIER|g" \
         "$MANIFEST_DIR/agent-deployment.yaml" \
         | kubectl apply -f -
 
@@ -266,35 +300,23 @@ deploy_agent() {
         --from-file=requirements.txt="$AGENT_DIR/requirements.txt" \
         --dry-run=client -o yaml | kubectl apply -f -
 
-    # Annotate the ServiceAccount with IRSA
+    # IRSA: bind the ServiceAccount to the agent's Bedrock role
     kubectl annotate serviceaccount agent-orchestrator-sa -n "$NS" \
-        "eks.amazonaws.com/role-arn=$BEDROCK_ROLE_ARN" \
+        "eks.amazonaws.com/role-arn=$AGENT_ROLE_ARN" \
         --overwrite
 
     # Restart the deployment so it picks up the real ConfigMap contents
-    kubectl -n "$NS" rollout restart deployment/agent-orchestrator 2>/dev/null || true
+    kubectl -n "$NS" rollout restart deployment/agent-orchestrator
 
     log "Waiting for agent-orchestrator to be ready (up to 5 min)..."
-    kubectl -n "$NS" rollout status deployment/agent-orchestrator --timeout=300s || {
-        log "WARNING: Agent deployment not ready within 5 min."
-        log "  Check logs: kubectl -n $NS logs deployment/agent-orchestrator -c agent"
-        log "  Common causes:"
-        log "    - PyPI unreachable (check egress policy)"
-        log "    - IRSA not working (check trust policy includes agent-orchestrator-sa)"
-    }
+    rollout_or_fail agent-orchestrator agent
 }
 
 deploy_openwebui() {
     log "Deploying OpenWebUI..."
     kubectl apply -f "$MANIFEST_DIR/openwebui-deployment.yaml"
-
-    log "Waiting for OpenWebUI to be ready (up to 5 min — first boot downloads models)..."
-    kubectl -n "$NS" rollout status deployment/openwebui --timeout=300s || {
-        log "WARNING: OpenWebUI not ready within 5 min."
-        log "  Check logs: kubectl -n $NS logs deployment/openwebui"
-        log "  Common cause: egress policy blocking HuggingFace model download."
-        log "  Verify: kubectl -n $NS get ciliumnetworkpolicy openwebui-allowlist"
-    }
+    log "Waiting for OpenWebUI to be ready (up to 5 min)..."
+    rollout_or_fail openwebui openwebui
 }
 
 print_success() {
@@ -305,60 +327,46 @@ print_success() {
     echo "Sandbox tier:    $SANDBOX_TIER"
     echo "Bedrock model:   $BEDROCK_MODEL_ID"
     echo "Bedrock region:  $REGION"
-    echo "IRSA role:       $BEDROCK_ROLE_ARN"
+    echo "Agent IAM role:  $AGENT_ROLE_ARN"
     echo ""
-    echo "Access OpenWebUI (ClusterIP — reach it via a local port-forward):"
+    echo "Open the chat UI (ClusterIP — reach it via a local port-forward):"
     echo "  kubectl -n $NS port-forward svc/openwebui 8080:8080"
-    echo "  Then open http://localhost:8080"
-    echo "  On first visit, create the admin account (WEBUI_AUTH is on)."
+    echo "  Then open http://localhost:8080 and create the admin account."
     echo ""
-    echo "Verify agent health:"
-    echo "  kubectl -n $NS exec deploy/agent-orchestrator -c agent -- python -c \"import urllib.request; print(urllib.request.urlopen('http://localhost:8000/health').read().decode())\""
-    echo ""
-    echo "Test tool-calling:"
-    echo "  kubectl -n $NS exec deploy/agent-orchestrator -c agent -- python -c \""
-    echo "  import urllib.request, json"
-    echo "  data = json.dumps({'messages':[{'role':'user','content':'Use code execution to print 2**10'}]}).encode()"
-    echo "  req = urllib.request.Request('http://localhost:8000/v1/chat/completions', data=data, headers={'Content-Type':'application/json'})"
-    echo "  resp = urllib.request.urlopen(req, timeout=300)"
-    echo "  print(json.loads(resp.read().decode())['choices'][0]['message']['content'])"
-    echo "  \""
-    echo ""
-    echo "Run conformance test:"
+    echo "Run the conformance test (drives the same OpenWebUI path):"
     echo "  ./conformance.sh"
 }
 
 uninstall() {
     log "Uninstalling agent-with-tools blueprint..."
 
-    # Remove deployments + services
-    kubectl -n "$NS" delete deployment agent-orchestrator --ignore-not-found
-    kubectl -n "$NS" delete deployment openwebui --ignore-not-found
-    kubectl -n "$NS" delete service agent-orchestrator --ignore-not-found
-    kubectl -n "$NS" delete service openwebui --ignore-not-found
+    # Deployments, services, RBAC, config
+    kubectl -n "$NS" delete deployment agent-orchestrator openwebui --ignore-not-found
+    kubectl -n "$NS" delete service agent-orchestrator openwebui --ignore-not-found
     kubectl -n "$NS" delete pvc openwebui-data --ignore-not-found
     kubectl -n "$NS" delete configmap agent-server-code --ignore-not-found
+    kubectl -n "$NS" delete secret agent-with-tools-conformance --ignore-not-found
     kubectl -n "$NS" delete serviceaccount agent-orchestrator-sa --ignore-not-found
     kubectl -n "$NS" delete role agent-orchestrator-role --ignore-not-found
     kubectl -n "$NS" delete rolebinding agent-orchestrator-binding --ignore-not-found
 
-    # Remove this blueprint's warm pools (both tiers)
-    render_warm_pools runc | kubectl delete -f - --ignore-not-found 2>/dev/null || true
-    render_warm_pools gvisor | kubectl delete -f - --ignore-not-found 2>/dev/null || true
+    # Warm pool and any claims still held by the agent
+    kubectl -n "$NS" delete sandboxwarmpool agent-with-tools-pool --ignore-not-found
+    kubectl -n "$NS" delete sandboxclaims -l agent-sandbox/managed-by=agent-with-tools --ignore-not-found
 
-    # Remove this blueprint's egress policies
-    kubectl delete -f "$MANIFEST_DIR/egress/cilium-agent-allowlist.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl delete -f "$MANIFEST_DIR/egress/cilium-openwebui-allowlist.yaml" --ignore-not-found 2>/dev/null || true
-    kubectl -n "$NS" delete applicationnetworkpolicy agent-orchestrator-allowlist --ignore-not-found 2>/dev/null || true
+    # This blueprint's network policies (both backends; missing CRDs are fine)
+    kubectl -n "$NS" delete networkpolicy agent-orchestrator-ingress --ignore-not-found
+    kubectl -n "$NS" delete ciliumnetworkpolicy agent-orchestrator-allowlist openwebui-allowlist \
+        --ignore-not-found 2>/dev/null || true
+    kubectl -n "$NS" delete applicationnetworkpolicy agent-orchestrator-allowlist openwebui-allowlist \
+        sandbox-python-dns --ignore-not-found 2>/dev/null || true
+
+    delete_agent_role
 
     # The shared sandbox-python templates, their ingress policy and auth
     # Secret, and the package-registries allowlist belong to the base
     # blueprint and may be used by other workloads, so they are left in place.
     log "Leaving shared sandbox-python templates, ingress policy, auth Secret, and package-registries allowlist in place."
-
-    # Remove any lingering sandbox pods created by the agent
-    kubectl -n "$NS" delete sandboxclaims -l agent-sandbox/managed-by=agent-with-tools --ignore-not-found 2>/dev/null || true
-
     log "Uninstall complete."
 }
 
@@ -366,9 +374,8 @@ case "$PHASE" in
     install)
         detect_compute_mode
         require_prereqs
-        ensure_platform_manifests
-        ensure_irsa_trust_policy
-        apply_egress_policies
+        ensure_agent_role
+        apply_network_policies
         apply_sandbox_templates
         deploy_agent
         deploy_openwebui
