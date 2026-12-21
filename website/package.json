@@ -17,9 +17,9 @@
     "dev": "docusaurus start"
   },
   "dependencies": {
-    "@babel/core": "^7.29.17",
-    "@babel/plugin-syntax-jsx": "^7.29.17",
-    "@babel/preset-react": "^7.29.17",
+    "@babel/core": "^8.1.5",
+    "@babel/plugin-syntax-jsx": "^8.1.5",
+    "@babel/preset-react": "^8.1.5",
     "@docusaurus/core": "^3.10.2",
     "@docusaurus/logger": "^3.10.2",
     "@docusaurus/plugin-client-redirects": "^3.10.2",
@@ -30,15 +30,15 @@
     "docusaurus-lunr-search": "^3.6.1",
     "prism-react-renderer": "^2.4.1",
     "raw-loader": "^4.0.2",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "react-slick": "^0.30.3",
-    "slick-carousel": "^1.8.1"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-slick": "^0.31.0",
+    "slick-carousel": "^2.0.0"
   },
   "devDependencies": {
-    "@babel/preset-react": "^7.29.17",
+    "@babel/preset-react": "^8.1.5",
     "front-matter-loader": "^2.0.0",
-    "js-yaml": "^4.3.3",
+    "js-yaml": "^5.6.0",
     "prettier": "^3.10.2",
     "remark-frontmatter": "^5.0.0"
   },
