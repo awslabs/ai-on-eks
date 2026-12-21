@@ -135,6 +135,14 @@ spec:
           args:
             - --root-dir=/workspace
             - --auth-token-sha256=$(SANDBOXD_TOKEN_SHA256)
+            # Cap captured output per command (sandboxd's default is
+            # unlimited). A command that prints more fails with a
+            # truncation error instead of filling worker memory or
+            # sending more text than the model accepts.
+            - --execute-default-stdout-limit-bytes=65536
+            - --execute-max-stdout-limit-bytes=65536
+            - --execute-default-stderr-limit-bytes=16384
+            - --execute-max-stderr-limit-bytes=16384
           env:
             # readOnlyRootFilesystem means the default $HOME isn't writable;
             # point it at the emptyDir so `pip install --user` has a target.

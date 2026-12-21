@@ -233,7 +233,9 @@ def process_chat(messages: list[dict], session_id: str) -> dict:
 
             logger.info("Executing tool: %s", fn_name)
             result = execute_tool(fn_name, fn_args, session_id)
-            logger.info("Tool result (%d chars): %s...", len(result), result[:200])
+            # Length only: tool output can contain user data, and tools.py
+            # already logs each call's status in its TOOL_EXEC record.
+            logger.info("Tool result: %d chars", len(result))
 
             working_messages.append({
                 "role": "tool",
