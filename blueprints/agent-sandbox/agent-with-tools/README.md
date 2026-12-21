@@ -79,10 +79,10 @@ cd blueprints/agent-sandbox/agent-with-tools
 
 The installer:
 1. Detects the compute mode (Standard EKS → gVisor, Auto Mode → runc) and checks the prerequisites
-2. Creates an IAM role for the agent that trusts only its ServiceAccount (or uses `AGENT_ROLE_ARN` unchanged if you set it)
+2. Creates an IAM role for the agent (`<cluster>-<region>-agent-with-tools`) that trusts only its ServiceAccount and is tagged with the cluster's ARN, or uses `AGENT_ROLE_ARN` unchanged if you set it
 3. Applies the network policies (see [Security boundaries](#security-boundaries))
 4. Creates the sandboxd token Secret, then applies the shared `sandbox-python` template and the warm pool
-5. Deploys the agent and OpenWebUI, and exits with an error if either doesn't roll out
+5. Waits for the warm pool to have a ready sandbox, then deploys the agent and OpenWebUI. It exits with an error and diagnostics if any of these don't become ready
 
 Then open the chat UI over a local port-forward. The OpenWebUI Service is `ClusterIP` by design — it isn't exposed publicly, because it proxies Bedrock and can run code in sandboxes.
 
@@ -145,6 +145,7 @@ The shared template's init container installs pinned numpy, pandas, and matplotl
 | Who can reach sandboxd | The base blueprint's `sandbox-python-ingress.yaml`: only pods labeled `sandbox-python/client: "true"` (the agent) can reach ports 8080/9090. sandboxd also requires the token from the `sandbox-python-auth` Secret; sandboxes hold only its SHA-256 digest. |
 | Credentials in sandboxes | None: no ServiceAccount token is mounted and no IAM role is bound. |
 | Agent permissions | IAM: Bedrock invoke only, via its own role. Kubernetes: SandboxClaims and Sandboxes in its namespace, no `pods/exec`. |
+| Tool output | sandboxd keeps at most 64 KiB of stdout and 16 KiB of stderr per call; larger output returns a short error so the model can print a summary instead. The agent logs each call's status and claim, not its output. |
 | Agent egress | Bedrock and STS in the configured region, PyPI, the Kubernetes API, sandboxd. |
 | Sandbox egress | The egress example's `package-registries` allowlist only. Sandboxes don't carry `egress-tier: sandbox`, so the reference agent's Bedrock/STS allowlist doesn't apply to them. |
 | OpenWebUI egress | DNS and the agent only (`OFFLINE_MODE=true` stops model downloads and update checks). |
@@ -164,12 +165,20 @@ Egress is enforced by Cilium on Standard EKS (`manifests/egress/cilium-*.yaml`) 
 ```
 
 The test uses the same path as a user: a local port-forward to OpenWebUI, an OpenWebUI account, and chat requests through OpenWebUI's API. Prompts use values derived from a random nonce, so the model can't produce the expected output without running the tool. It checks that:
-1. `code_execute` ran: the agent logged a successful run with the expected output, the reply contains it, and the sandbox's claim was deleted.
+1. `code_execute` ran: the reply contains the computed value, the agent logged a successful run of that tool, and the sandbox's claim was deleted.
 2. `data_analysis_execute` ran with pandas, checked the same way.
 3. A pod outside OpenWebUI can reach OpenWebUI but not the agent.
 4. From a sandbox, PyPI is reachable and example.com, Bedrock, and STS are blocked.
+5. A tool call that prints more than the output limit returns a short error instead of the output.
 
-The first run creates the OpenWebUI admin account and stores its credentials in the `agent-with-tools-conformance` Secret. Any setup failure fails the test.
+If you already created an OpenWebUI account in the browser, OpenWebUI won't allow the test to sign up another one. Give the test your account first:
+
+```bash
+kubectl -n agent-sandboxes create secret generic agent-with-tools-conformance \
+  --from-literal=email='you@example.com' --from-literal=password='your-password'
+```
+
+If no account exists yet, the test creates the admin account itself and stores its credentials in that Secret. Any setup failure fails the test.
 
 ## Cleanup
 
@@ -177,7 +186,7 @@ The first run creates the OpenWebUI admin account and stores its credentials in 
 ./install.sh uninstall
 ```
 
-Removes the agent, OpenWebUI, the warm pool and any claims, this blueprint's network policies, and the agent IAM role if `install.sh` created it. A role passed in with `AGENT_ROLE_ARN` is left alone. The shared `sandbox-python` templates, their ingress policy and token Secret, and the `package-registries` allowlist stay in place because other workloads may use them.
+Removes the agent, OpenWebUI, the warm pool and any claims, this blueprint's network policies, and the agent IAM role if it's tagged for this cluster. A role passed in with `AGENT_ROLE_ARN` is left alone. The shared `sandbox-python` templates, their ingress policy and token Secret, and the `package-registries` allowlist stay in place because other workloads may use them.
 
 ## Files in this directory
 

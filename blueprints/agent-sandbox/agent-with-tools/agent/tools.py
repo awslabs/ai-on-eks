@@ -49,6 +49,12 @@ CLAIM_LABELS = {"agent-sandbox/managed-by": "agent-with-tools"}
 
 # Seconds a single code snippet may run before sandboxd kills it.
 COMMAND_TIMEOUT = 60
+# Output caps enforced by sandboxd (--execute-max-{stdout,stderr}-limit-bytes
+# in the sandbox-python templates). Used only in the message to the model.
+STDOUT_LIMIT_BYTES = 65536
+STDERR_LIMIT_BYTES = 16384
+# sandboxd rejects output over its limits; the SDK surfaces that as this error.
+_TRUNCATED_MESSAGE = "sandboxd truncated the command output"
 # Upper bound on a claim's life. The agent deletes each claim as soon as
 # its call finishes; this expiry is the backstop if the agent dies first.
 SANDBOX_TTL_SECONDS = int(os.environ.get("SANDBOX_TTL_SECONDS", "600"))
@@ -81,7 +87,8 @@ def _run_in_sandbox(tool: str, role: str, command: str, files: dict[str, str] | 
 
     `files` maps workspace-relative paths to contents, written before the
     command runs. Logs one structured `TOOL_EXEC` line per call (tool,
-    claim, exit code) so operators and conformance.sh can see what ran.
+    claim, status, exit code), never the output itself, so operators and
+    conformance.sh can see what ran.
     """
     sandbox = _client.create_sandbox(
         warmpool=SANDBOX_POOL,
@@ -90,24 +97,35 @@ def _run_in_sandbox(tool: str, role: str, command: str, files: dict[str, str] | 
         shutdown_after_seconds=SANDBOX_TTL_SECONDS,
     )
     claim = sandbox.claim_name
+    record = {"tool": tool, "claim": claim}
     try:
         for path, content in (files or {}).items():
             sandbox.files.write(path, content)
-        result = sandbox.commands.run(
-            command, timeout=COMMAND_TIMEOUT + 30, command_timeout=COMMAND_TIMEOUT
-        )
-        logger.info(
-            "TOOL_EXEC %s",
-            json.dumps({
-                "tool": tool,
-                "claim": claim,
-                "exit_code": result.exit_code,
-                "timed_out": result.timed_out,
-                "stdout_tail": result.stdout.strip()[-200:],
-            }),
+        try:
+            result = sandbox.commands.run(
+                command, timeout=COMMAND_TIMEOUT + 30, command_timeout=COMMAND_TIMEOUT
+            )
+        except RuntimeError as e:
+            if _TRUNCATED_MESSAGE not in str(e):
+                raise
+            record.update(status="output_too_large")
+            return (
+                "ERROR: the command produced more output than the sandbox returns "
+                f"(limits: {STDOUT_LIMIT_BYTES // 1024} KiB stdout, "
+                f"{STDERR_LIMIT_BYTES // 1024} KiB stderr), so no output was kept. "
+                "Print a summary instead, for example df.head(), len(rows), or "
+                "aggregate values."
+            )
+        record.update(
+            status="timed_out" if result.timed_out else "ok",
+            exit_code=result.exit_code,
         )
         return _format_result(result)
+    except Exception:
+        record.setdefault("status", "error")
+        raise
     finally:
+        logger.info("TOOL_EXEC %s", json.dumps(record))
         sandbox.terminate()
 
 

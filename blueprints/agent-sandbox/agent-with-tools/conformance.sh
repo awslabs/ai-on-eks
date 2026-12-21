@@ -4,14 +4,16 @@
 # Drives the documented user path: a local port-forward to OpenWebUI,
 # an OpenWebUI account, and chat requests through OpenWebUI's API, which
 # forwards them to the agent-orchestrator. Then checks:
-#   1. code_execute ran in a sandbox: the agent logged a TOOL_EXEC record
-#      for it with exit code 0 and the expected output, the reply contains
-#      that output, and the sandbox's claim was deleted afterwards.
+#   1. code_execute ran in a sandbox: the reply contains the computed
+#      value, the agent logged a successful TOOL_EXEC record for the tool
+#      (status ok, exit code 0), and the sandbox's claim was deleted.
 #   2. data_analysis_execute, the same way, using pandas.
 #   3. Only OpenWebUI can reach the orchestrator: a pod in another
 #      namespace can reach OpenWebUI but not the orchestrator.
 #   4. Worker egress: from a sandbox, PyPI works; example.com and the
 #      regional Bedrock and STS endpoints are blocked.
+#   5. Output limit: a tool call that prints more than sandboxd's capture
+#      limit returns a short error to the model instead of the output.
 #
 # The prompts use values derived from a random nonce, so the model can't
 # produce the expected output without running the tool.
@@ -19,9 +21,16 @@
 # Run after install.sh has completed:
 #   ./conformance.sh
 #
-# The first run creates the OpenWebUI admin account and stores its
-# credentials in the agent-with-tools-conformance Secret; later runs sign
-# in with them. Exits 0 on pass, 1 on any failure (including setup errors).
+# OpenWebUI account: the test signs in with the credentials in the
+# agent-with-tools-conformance Secret (keys: email, password). If that
+# Secret doesn't exist and OpenWebUI has no users yet, the test creates
+# the admin account and stores it there. If you already created an
+# account in the browser, OpenWebUI won't allow a second signup, so give
+# the test your account first:
+#   kubectl -n agent-sandboxes create secret generic agent-with-tools-conformance \
+#     --from-literal=email='you@example.com' --from-literal=password='...'
+#
+# Exits 0 on pass, 1 on any failure (including setup errors).
 
 set -euo pipefail
 
@@ -107,21 +116,27 @@ EOF
 }
 export OWUI
 
+# json_body KEY VALUE ... — a JSON object built with json.dumps, so values
+# containing quotes or backslashes are encoded correctly.
+json_body() {
+    python3 -c 'import json,sys; a=sys.argv[1:]; print(json.dumps(dict(zip(a[::2], a[1::2]))))' "$@"
+}
+
 if kubectl -n "$NS" get secret "$CREDS_SECRET" >/dev/null 2>&1; then
     EMAIL=$(kubectl -n "$NS" get secret "$CREDS_SECRET" -o jsonpath='{.data.email}' | base64 -d)
     PASSWORD=$(kubectl -n "$NS" get secret "$CREDS_SECRET" -o jsonpath='{.data.password}' | base64 -d)
-    AUTH=$(owui POST /api/v1/auths/signin "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}") \
-        || fail "Could not sign in to OpenWebUI with the stored conformance account"
+    AUTH=$(owui POST /api/v1/auths/signin "$(json_body email "$EMAIL" password "$PASSWORD")") \
+        || fail "Could not sign in to OpenWebUI as $EMAIL (from Secret $CREDS_SECRET). Check the email and password."
     log "Signed in to OpenWebUI as $EMAIL"
 else
     EMAIL="conformance@agent-with-tools.local"
     PASSWORD="Awt-$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
-    AUTH=$(owui POST /api/v1/auths/signup \
-        "{\"name\":\"conformance\",\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}") \
-        || fail "OpenWebUI signup failed. If an account already exists, create Secret $CREDS_SECRET with its email/password."
+    AUTH=$(owui POST /api/v1/auths/signup "$(json_body name conformance email "$EMAIL" password "$PASSWORD")") \
+        || fail "OpenWebUI already has an account, so it won't allow another signup. Give the test your account first:
+  kubectl -n $NS create secret generic $CREDS_SECRET --from-literal=email='<email>' --from-literal=password='<password>'"
     kubectl -n "$NS" create secret generic "$CREDS_SECRET" \
         --from-literal=email="$EMAIL" --from-literal=password="$PASSWORD" >/dev/null
-    log "Created OpenWebUI account $EMAIL (stored in Secret $CREDS_SECRET)"
+    log "Created OpenWebUI admin account $EMAIL (stored in Secret $CREDS_SECRET)"
 fi
 OWUI_TOKEN=$(echo "$AUTH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
 export OWUI_TOKEN
@@ -142,32 +157,35 @@ chat() {
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
 }
 
-# assert_tool_ran TOOL EXPECTED SINCE — check the agent's TOOL_EXEC records
-# since SINCE (RFC 3339) for a successful TOOL call whose output contains
-# EXPECTED, then check every claim it used has been deleted.
+# assert_tool_ran TOOL SINCE — check the agent's TOOL_EXEC records since
+# SINCE (RFC 3339) for a successful TOOL call (status ok, exit code 0),
+# then check every claim it used has been deleted. The records carry no
+# output; the caller checks the computed value in the reply.
 assert_tool_ran() {
-    local tool="$1" expected="$2" since="$3" claims
+    local tool="$1" since="$2" claims
     # All agent pods: right after a rollout an old pod can still be terminating,
     # and `logs deployment/...` would pick one pod arbitrarily.
     claims=$(kubectl -n "$NS" logs -l app=agent-orchestrator -c agent --since-time="$since" --tail=-1 \
         | python3 -c '
 import json, sys
-tool, expected = sys.argv[1], sys.argv[2]
+tool = sys.argv[1]
 runs = [json.loads(l.split("TOOL_EXEC ", 1)[1]) for l in sys.stdin if "TOOL_EXEC " in l]
 mine = [r for r in runs if r["tool"] == tool]
-ok = [r for r in mine if r["exit_code"] == 0 and not r["timed_out"] and expected in r["stdout_tail"]]
-if not ok:
-    sys.exit(f"no successful {tool} run with output {expected!r}; runs seen: {runs}")
-print(" ".join(r["claim"] for r in mine))' "$tool" "$expected" 2>&1) || fail "$tool: $claims"
-    log "  agent log: $tool exited 0 with the expected output (claims: $claims)"
-    local c
+if not any(r.get("status") == "ok" and r.get("exit_code") == 0 for r in mine):
+    sys.exit(f"no successful {tool} run; runs seen: {runs}")
+print(" ".join(r["claim"] for r in mine))' "$tool" 2>&1) || fail "$tool: $claims"
+    log "  agent log: $tool ran in a sandbox and exited 0 (claims: $claims)"
+    local c found
     for c in $claims; do
+        # --ignore-not-found: a deleted claim is a successful, empty result.
+        # Any error (authorization, API outage) fails the test instead.
         for _ in $(seq 1 30); do
-            kubectl -n "$NS" get sandboxclaim "$c" >/dev/null 2>&1 || break
+            found=$(kubectl -n "$NS" get sandboxclaim "$c" --ignore-not-found -o name) \
+                || fail "$tool: could not check SandboxClaim $c (kubectl get failed)"
+            [ -z "$found" ] && break
             sleep 2
         done
-        kubectl -n "$NS" get sandboxclaim "$c" >/dev/null 2>&1 \
-            && fail "$tool: SandboxClaim $c still exists 60s after the call"
+        [ -z "$found" ] || fail "$tool: SandboxClaim $c still exists 60s after the call"
     done
     log "  claims deleted after the call"
 }
@@ -186,7 +204,7 @@ import hashlib
 print(hashlib.sha256(b'$NONCE').hexdigest()[:16])") || fail "Test 1: chat request failed"
 echo "$REPLY_1" | grep -q "$EXPECTED_1" || fail "Test 1: reply does not contain $EXPECTED_1: $REPLY_1"
 log "  reply contains the computed value $EXPECTED_1"
-assert_tool_ran code_execute "$EXPECTED_1" "$SINCE"
+assert_tool_ran code_execute "$SINCE"
 log "PASS: code_execute"
 
 # --- Test 2: data_analysis_execute through OpenWebUI ----------------------
@@ -205,7 +223,7 @@ df = pd.DataFrame({'x': [int(hashlib.sha256(f'$NONCE-{i}'.encode()).hexdigest()[
 print(int(df['x'].sum()))") || fail "Test 2: chat request failed"
 echo "$REPLY_2" | tr -d ',' | grep -q "$EXPECTED_2" || fail "Test 2: reply does not contain $EXPECTED_2: $REPLY_2"
 log "  reply contains the computed value $EXPECTED_2"
-assert_tool_ran data_analysis_execute "$EXPECTED_2" "$SINCE"
+assert_tool_ran data_analysis_execute "$SINCE"
 log "PASS: data_analysis_execute"
 
 # --- Test 3: only OpenWebUI can reach the orchestrator --------------------
@@ -279,6 +297,24 @@ for denied in example.com bedrock sts; do
 done
 log "  worker reaches PyPI; example.com, Bedrock and STS are blocked"
 log "PASS: worker egress"
+
+# --- Test 5: tool output limit ------------------------------------------
+
+log ""
+log "=== Test 5: tool output limit ==="
+# Called inside the agent pod, so the model isn't involved: print ~200 KB,
+# well over the 64 KiB stdout limit set in the sandbox-python templates.
+AGENT_POD=$(kubectl -n "$NS" get pods -l app=agent-orchestrator \
+    --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
+[ -n "$AGENT_POD" ] || fail "Test 5: no running agent pod"
+LIMIT_OUT=$(kubectl -n "$NS" exec "$AGENT_POD" -c agent -- sh -c 'cd /workspace && python -c "
+import tools
+out = tools.execute_tool(\"code_execute\", {\"code\": \"print(\x27x\x27 * 200000)\"}, \"conformance\")
+print(\"LEN\", len(out)); print(out[:200])"' 2>&1) || fail "Test 5: exec into $AGENT_POD failed: $LIMIT_OUT"
+echo "$LIMIT_OUT" | grep -q "more output than the sandbox returns" \
+    || fail "Test 5: large output was not limited: $(echo "$LIMIT_OUT" | head -c 300)"
+log "  ~200 KB of output returned a $(echo "$LIMIT_OUT" | awk '/^LEN/{print $2}')-character error instead"
+log "PASS: tool output is bounded"
 
 # --- Summary ---------------------------------------------------------------
 

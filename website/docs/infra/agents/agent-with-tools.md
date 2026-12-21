@@ -51,7 +51,9 @@ cd blueprints/agent-sandbox/agent-with-tools
 ./install.sh
 ```
 
-The installer checks the prerequisites, creates an IAM role for the agent, applies the network policies, applies the shared `sandbox-python` template and warm pool, and deploys the agent and OpenWebUI. It exits with an error if any step fails.
+The installer checks the prerequisites, creates an IAM role for the agent, applies the network policies and the shared `sandbox-python` template and warm pool, waits for a ready sandbox, and deploys the agent and OpenWebUI. It exits with an error and diagnostics if any step fails.
+
+The agent's role is named `<cluster>-<region>-agent-with-tools` and tagged with the cluster's ARN, so clusters with the same name in different regions don't share it.
 
 To use an existing IAM role instead, set `AGENT_ROLE_ARN`. It must trust `system:serviceaccount:agent-sandboxes:agent-orchestrator-sa` and allow `bedrock:InvokeModel`. The installer doesn't modify it.
 
@@ -82,7 +84,11 @@ Each tool call creates a claim and deletes it when the call finishes.
 
 The conformance test runs the same OpenWebUI path and checks that each tool actually ran, that only OpenWebUI can reach the agent, and that sandboxes can reach PyPI but not Bedrock, STS, or other sites:
 
+Because you created an OpenWebUI account in the previous step, give the test that account first. OpenWebUI allows only one signup, the first admin:
+
 ```bash
+kubectl -n agent-sandboxes create secret generic agent-with-tools-conformance \
+  --from-literal=email='you@example.com' --from-literal=password='your-password'
 ./conformance.sh
 ```
 
@@ -91,6 +97,7 @@ The conformance test runs the same OpenWebUI path and checks that each tool actu
 - **Sandboxes hold no credentials.** No ServiceAccount token is mounted and no IAM role is bound.
 - **Only the agent can drive sandboxes.** A NetworkPolicy admits the sandboxd ports only from the agent, and sandboxd requires a bearer token. Sandboxes hold only the token's SHA-256 digest.
 - **Only OpenWebUI can call the agent,** so the OpenWebUI login can't be bypassed from inside the cluster.
+- **Tool output is bounded.** Each call keeps at most 64 KiB of output; larger output returns a short error, and the agent logs only each call's status.
 - **Egress is allowlisted for every component.** The agent reaches Bedrock, STS, PyPI, and the Kubernetes API. Sandboxes reach package registries. OpenWebUI reaches only the agent.
 
 ## Clean up

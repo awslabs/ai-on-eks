@@ -70,10 +70,16 @@ fi
 CLUSTER_NAME="${CLUSTER_NAME:-agent-sandbox}"
 
 # IAM role this blueprint creates for the agent when AGENT_ROLE_ARN is
-# unset. Tagged so uninstall only ever deletes a role it created.
-AGENT_ROLE_NAME="${CLUSTER_NAME}-agent-with-tools-bedrock"
-ROLE_TAG_KEY="agent-sandbox/created-by"
-ROLE_TAG_VALUE="agent-with-tools"
+# unset. IAM role names are account-wide but cluster names are only
+# unique per region, so the name includes the region, and the role is
+# tagged with the owning cluster's ARN. install and uninstall only change
+# or delete a role whose tag matches this cluster.
+AGENT_ROLE_NAME="${CLUSTER_NAME}-${REGION}-agent-with-tools"
+ROLE_TAG_KEY="agent-sandbox/cluster-arn"
+[ -n "${AGENT_ROLE_ARN:-}" ] || [ "${#AGENT_ROLE_NAME}" -le 64 ] || {
+    echo "FAIL: generated IAM role name '$AGENT_ROLE_NAME' is longer than 64 characters; set AGENT_ROLE_ARN to an existing role." >&2
+    exit 1
+}
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -145,6 +151,10 @@ ensure_agent_role() {
         --open-id-connect-provider-arn "arn:aws:iam::${account_id}:oidc-provider/${issuer}" >/dev/null 2>&1 \
         || fail "IAM OIDC provider for the cluster is missing — the infra/agent-sandbox install creates it."
 
+    local cluster_arn
+    cluster_arn=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" \
+        --query 'cluster.arn' --output text)
+
     trust=$(mktemp -t awt-trust.XXXXXX.json)
     perms=$(mktemp -t awt-perms.XXXXXX.json)
     # Clear the trap as it fires, so it doesn't run on later returns.
@@ -167,11 +177,10 @@ EOF
         | sed -e "s|<ACCOUNT_ID>|$account_id|g" > "$perms"
 
     if aws iam get-role --role-name "$AGENT_ROLE_NAME" >/dev/null 2>&1; then
-        local tag
-        tag=$(aws iam list-role-tags --role-name "$AGENT_ROLE_NAME" \
-            --query "Tags[?Key=='$ROLE_TAG_KEY'].Value" --output text)
-        [ "$tag" = "$ROLE_TAG_VALUE" ] \
-            || fail "IAM role $AGENT_ROLE_NAME exists but was not created by this blueprint. Set AGENT_ROLE_ARN to use it."
+        local owner
+        owner=$(role_owner)
+        [ "$owner" = "$cluster_arn" ] \
+            || fail "IAM role $AGENT_ROLE_NAME exists but belongs to ${owner:-no cluster} (expected $cluster_arn). Set AGENT_ROLE_ARN to use a role of your own."
         log "Updating agent IAM role $AGENT_ROLE_NAME (trust follows the current OIDC provider)..."
         aws iam update-assume-role-policy --role-name "$AGENT_ROLE_NAME" \
             --policy-document "file://$trust" >/dev/null
@@ -180,22 +189,33 @@ EOF
         aws iam create-role --role-name "$AGENT_ROLE_NAME" \
             --assume-role-policy-document "file://$trust" \
             --description "agent-with-tools orchestrator - Bedrock invoke (IRSA)" \
-            --tags "Key=$ROLE_TAG_KEY,Value=$ROLE_TAG_VALUE" >/dev/null
+            --tags "Key=$ROLE_TAG_KEY,Value=$cluster_arn" >/dev/null
     fi
     aws iam put-role-policy --role-name "$AGENT_ROLE_NAME" \
         --policy-name BedrockInvoke --policy-document "file://$perms"
     AGENT_ROLE_ARN="arn:aws:iam::${account_id}:role/${AGENT_ROLE_NAME}"
 }
 
+role_owner() {
+    # Cluster ARN the agent role is tagged with (empty if untagged).
+    aws iam list-role-tags --role-name "$AGENT_ROLE_NAME" \
+        --query "Tags[?Key=='$ROLE_TAG_KEY'].Value" --output text 2>/dev/null || echo ""
+}
+
 delete_agent_role() {
+    if [ -n "${AGENT_ROLE_ARN:-}" ]; then
+        log "Leaving caller-supplied role $AGENT_ROLE_ARN in place."
+        return 0
+    fi
     if ! aws iam get-role --role-name "$AGENT_ROLE_NAME" >/dev/null 2>&1; then
         return 0
     fi
-    local tag
-    tag=$(aws iam list-role-tags --role-name "$AGENT_ROLE_NAME" \
-        --query "Tags[?Key=='$ROLE_TAG_KEY'].Value" --output text 2>/dev/null || echo "")
-    if [ "$tag" != "$ROLE_TAG_VALUE" ]; then
-        log "Leaving IAM role $AGENT_ROLE_NAME in place (not created by this blueprint)."
+    local cluster_arn owner
+    cluster_arn=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" \
+        --query 'cluster.arn' --output text 2>/dev/null || echo "")
+    owner=$(role_owner)
+    if [ -z "$cluster_arn" ] || [ "$owner" != "$cluster_arn" ]; then
+        log "Leaving IAM role $AGENT_ROLE_NAME in place (tagged for ${owner:-no cluster}, not ${cluster_arn:-this cluster})."
         return 0
     fi
     log "Deleting agent IAM role $AGENT_ROLE_NAME..."
@@ -267,6 +287,38 @@ apply_sandbox_templates() {
     log "Applying shared sandbox-python template + warm pool (tier: $SANDBOX_TIER)..."
     kubectl apply -f "$BASE_MANIFEST_DIR/sandbox-python-${SANDBOX_TIER}.yaml"
     render "$MANIFEST_DIR/sandbox-warm-pools.yaml" | kubectl apply -f -
+}
+
+wait_for_worker() {
+    # A tool call needs a ready sandbox. Wait until the warm pool reports at
+    # least one, so a broken runtime (e.g. gVisor bootstrap) or a failed
+    # package install fails the install instead of every tool call.
+    local pool=agent-with-tools-pool ready="" i
+    log "Waiting for a ready sandbox in $pool (up to 10 min — the first one may need a new node)..."
+    for i in $(seq 1 60); do
+        ready=$(kubectl -n "$NS" get sandboxwarmpool "$pool" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "")
+        if [ -n "$ready" ] && [ "$ready" -ge 1 ]; then
+            log "Warm pool $pool has $ready ready sandbox(es)."
+            return 0
+        fi
+        sleep 10
+    done
+    echo "" >&2
+    echo "Diagnostics for warm pool $pool:" >&2
+    kubectl -n "$NS" get sandboxwarmpool "$pool" -o wide >&2 || true
+    local pods p c
+    pods=$(kubectl -n "$NS" get pods -l agent-sandbox/role=python -o name 2>/dev/null || echo "")
+    kubectl -n "$NS" get pods -l agent-sandbox/role=python -o wide >&2 || true
+    for p in $pods; do
+        echo "--- events for $p" >&2
+        kubectl -n "$NS" get events --field-selector "involvedObject.name=${p#pod/}" \
+            --sort-by=.lastTimestamp 2>/dev/null | tail -10 >&2 || true
+        for c in install-sandboxd install-python-packages python-runtime; do
+            echo "--- logs $p -c $c" >&2
+            kubectl -n "$NS" logs "$p" -c "$c" --tail=20 >&2 2>/dev/null || true
+        done
+    done
+    fail "warm pool $pool has no ready sandbox after 10 minutes, so tool calls can't run."
 }
 
 rollout_or_fail() {
@@ -377,6 +429,7 @@ case "$PHASE" in
         ensure_agent_role
         apply_network_policies
         apply_sandbox_templates
+        wait_for_worker
         deploy_agent
         deploy_openwebui
         print_success
