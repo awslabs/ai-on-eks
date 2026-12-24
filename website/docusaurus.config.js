@@ -86,6 +86,7 @@ const config = {
                     {type: 'doc', docId: 'infra/index', position: 'left', label: 'Infrastructure'},
                     {type: 'doc', docId: 'blueprints/index', position: 'left', label: 'Blueprints'},
                     {type: 'doc', docId: 'guidance/index', position: 'left', label: 'Guidance'},
+                    {to: '/cluster-builder', position: 'left', label: 'Cluster Builder'},
                     {href: 'https://github.com/awslabs/ai-on-eks', label: 'GitHub', position: 'right'},
                     {type: 'localeDropdown', position: 'right'},
                 ],
@@ -120,6 +121,7 @@ const config = {
         }),
 
     plugins: [require.resolve('docusaurus-lunr-search'),
+        require.resolve('./src/plugins/cluster-builder'),
         ['@docusaurus/plugin-client-redirects', {
             createRedirects(existingPath) {
                 if (existingPath.includes('/docs/guidance')) {
