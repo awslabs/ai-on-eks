@@ -17,7 +17,7 @@
     "dev": "docusaurus start"
   },
   "dependencies": {
-    "@babel/core": "^8.1.5",
+    "@babel/core": "^8.1.8",
     "@babel/plugin-syntax-jsx": "^8.1.5",
     "@babel/preset-react": "^8.1.5",
     "@docusaurus/core": "^3.10.2",
