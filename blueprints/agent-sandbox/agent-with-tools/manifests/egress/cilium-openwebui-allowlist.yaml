@@ -1,0 +1,37 @@
+# Egress allowlist for OpenWebUI (Cilium backend).
+#
+# OpenWebUI only needs DNS and the agent-orchestrator API: it runs with
+# OFFLINE_MODE=true (openwebui-deployment.yaml), so it doesn't download
+# models or check for updates. Same scope as anp-openwebui-allowlist.yaml
+# on Auto Mode.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: openwebui-allowlist
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/tier: app
+    agent-sandbox/role: agent-with-tools
+spec:
+  description: "Egress for OpenWebUI — DNS and the agent-orchestrator only."
+  endpointSelector:
+    matchLabels:
+      app: openwebui
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            app: agent-orchestrator
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP

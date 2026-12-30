@@ -110,7 +110,7 @@ variable "enable_eks_auto_mode" {
 variable "allowed_inbound_cidrs" {
   description = "Comma separated string of allowed inbound CIDRs. Used for ingress deployments to restrict access on the load balancer."
   type        = string
-  default     = "0.0.0.0/0"
+  default     = "203.0.113.10/32"
 }
 
 # EKS Addons
@@ -175,7 +175,7 @@ variable "enable_aws_neuron_device_plugin" {
 variable "aws_neuron_device_plugin_version" {
   description = "AWS Neuron Device Plugin chart version"
   type        = string
-  default     = "1.10.0"
+  default     = "1.12.1"
 }
 variable "enable_aws_neuron_dra_driver" {
   description = "Enable the AWS Neuron DRA driver (Dynamic Resource Allocation). Requires Kubernetes >= 1.34 and the neuron-dra-static NodePool. Must not share nodes with the Neuron device plugin."
@@ -185,7 +185,7 @@ variable "enable_aws_neuron_dra_driver" {
 variable "aws_neuron_dra_driver_version" {
   description = "AWS Neuron DRA driver (neuron-helm-chart) chart version"
   type        = string
-  default     = "1.11.2"
+  default     = "1.12.1"
 }
 variable "enable_aws_neuron_monitor" {
   description = "Enable AWS Neuron Monitor"

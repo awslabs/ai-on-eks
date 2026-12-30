@@ -1,0 +1,31 @@
+# DNS for sandbox-python pods (ANP backend — Auto Mode).
+#
+# The base egress example's package-registries ApplicationNetworkPolicy
+# allows the registry hostnames but has no DNS rule, and sandbox-python
+# pods are deliberately outside the reference agent's sandbox-llm
+# allowlist. This adds CoreDNS so sandboxes can resolve the registries.
+# Policies are additive: everything else stays denied.
+#
+# install.sh renders __COREDNS_IP__ (.10 of the cluster's Service CIDR).
+apiVersion: networking.k8s.aws/v1alpha1
+kind: ApplicationNetworkPolicy
+metadata:
+  name: sandbox-python-dns
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/role: agent-with-tools
+spec:
+  podSelector:
+    matchLabels:
+      agent-sandbox/role: python
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: __COREDNS_IP__/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

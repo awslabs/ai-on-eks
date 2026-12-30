@@ -95,7 +95,7 @@ enable_milvus               = true
 enable_mcp_gateway_registry = true
 max_user_namespaces         = 16384
 acm_certificate_domain      = "agents.example.com"  # 도메인으로 업데이트
-allowed_inbound_cidrs       = "0.0.0.0/0"           # 인바운드 IP 제한
+allowed_inbound_cidrs       = "203.0.113.10/32"           # 인바운드 IP 제한
 ```
 
 ### 3단계: 배포
@@ -150,7 +150,7 @@ MCP Gateway Registry는 `https://mcpregistry.<your-domain>`에서 사용할 수 
 | `region` | AWS 리전 | `us-west-2` |
 | `eks_cluster_version` | EKS 버전 | `1.34` |
 | `acm_certificate_domain` | TLS 인증서용 도메인 | `""` (필수) |
-| `allowed_inbound_cidrs` | 로드 밸런서를 통해 허용되는 CIDR 범위 | `0.0.0.0/0` |
+| `allowed_inbound_cidrs` | 로드 밸런서를 통해 허용되는 CIDR 범위 | `203.0.113.10/32` |
 | `enable_langfuse` | Langfuse 배포 | `true` |
 | `enable_gitlab` | GitLab 배포 | `true` |
 | `enable_milvus` | Milvus 배포 | `true` |
