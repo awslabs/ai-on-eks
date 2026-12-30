@@ -130,6 +130,19 @@ Choosing the appropriate Amazon FSx service depends on the characteristics of yo
 This section is WIP, and will get more FSx service specific guides in the future.
 :::
 
+### Using FSx for Lustre with EFA to load model artifacts
+
+Amazon FSx for Lustre supports Elastic Fabric Adapter (EFA), which increases throughput per client instance. It is a good
+fit when several workloads already share a Lustre file system, or when you need a POSIX file system with high
+throughput per client in one Availability Zone.
+
+Before you choose it, note that an EFA-enabled file system lives in a single Availability Zone, you pay for the
+provisioned capacity and throughput whether or not models are being read, and you cannot enable or disable EFA on an
+existing file system.
+
+For the requirements, node setup and how to verify that data moves over EFA, see
+[Accelerating model loading with FSx for Lustre over EFA](../3-accelerate-model-load-over-efa.md).
+
 ### Using Trident CSI driver to provide access to model artifacts on Amazon FSx for NetApp ONTAP
 
 **Architecture overview**
