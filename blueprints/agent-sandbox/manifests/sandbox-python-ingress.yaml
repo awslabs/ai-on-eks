@@ -1,0 +1,36 @@
+# Ingress policy for sandbox-python pods.
+#
+# sandboxd listens on the pod network (REST :8080, gRPC :9090), and
+# in-cluster SDK clients connect straight to the pod IP, bypassing the
+# sandbox-router's authorization. This policy limits who can reach those
+# ports: only pods in this namespace labeled `sandbox-python/client: "true"`.
+# All other ingress to sandbox-python pods is denied. Label a workload
+# with it to let that workload drive sandboxes through the SDK.
+#
+# A standard Kubernetes NetworkPolicy, enforced by Cilium on Standard
+# EKS and by the VPC CNI network policy controller on EKS Auto Mode.
+# Kubelet readiness probes (/v1/health) come from the node and are not
+# affected.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-python-ingress
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/role: python
+spec:
+  podSelector:
+    matchLabels:
+      agent-sandbox/role: python
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              sandbox-python/client: "true"
+      ports:
+        - port: 8080
+          protocol: TCP
+        - port: 9090
+          protocol: TCP

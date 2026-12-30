@@ -1,0 +1,32 @@
+# Ingress policy for the agent-orchestrator.
+#
+# The orchestrator's API (port 8000) has no authentication of its own;
+# users authenticate to OpenWebUI, which then calls the orchestrator.
+# This policy keeps that the only way in: only OpenWebUI pods may reach
+# port 8000, so other pods can't bypass the OpenWebUI login, run code in
+# sandboxes, or spend Bedrock tokens. Kubelet health probes come from the
+# node and are not affected.
+#
+# A standard Kubernetes NetworkPolicy, enforced by Cilium on Standard EKS
+# and by the VPC CNI network policy controller on EKS Auto Mode.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-orchestrator-ingress
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/role: agent-with-tools
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-orchestrator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: openwebui
+      ports:
+        - port: 8000
+          protocol: TCP

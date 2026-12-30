@@ -1,0 +1,64 @@
+# Egress allowlist for the agent-orchestrator pod (ANP backend — Auto Mode).
+#
+# Auto Mode equivalent of cilium-agent-allowlist.yaml. Once this policy
+# selects the agent, all of its egress is denied except what is listed
+# here, DNS included.
+#
+# install.sh renders the placeholders:
+#   __REGION__             the configured AWS region (Bedrock + STS hostnames)
+#   __COREDNS_IP__         .10 of the cluster's Service CIDR (Auto Mode runs
+#                          CoreDNS on each node at this address)
+#   __KUBERNETES_SVC_IP__  .1 of the Service CIDR (the Kubernetes API)
+# See https://docs.aws.amazon.com/eks/latest/userguide/auto-net-pol.html
+apiVersion: networking.k8s.aws/v1alpha1
+kind: ApplicationNetworkPolicy
+metadata:
+  name: agent-orchestrator-allowlist
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/tier: app
+    agent-sandbox/role: agent-with-tools
+spec:
+  podSelector:
+    matchLabels:
+      egress-tier: agent
+  policyTypes:
+    - Egress
+  egress:
+    # DNS (CoreDNS)
+    - to:
+        - ipBlock:
+            cidr: __COREDNS_IP__/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Kubernetes API (the sandbox SDK manages SandboxClaims)
+    - to:
+        - ipBlock:
+            cidr: __KUBERNETES_SVC_IP__/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # sandboxd on sandbox-python pods (REST :8080, gRPC :9090)
+    - to:
+        - podSelector:
+            matchLabels:
+              agent-sandbox/role: python
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+    # Bedrock + regional STS (IRSA) in the configured region, and PyPI
+    # (the agent pip-installs its requirements at startup)
+    - to:
+        - domainNames:
+            - "bedrock-runtime.__REGION__.amazonaws.com"
+            - "sts.__REGION__.amazonaws.com"
+            - "pypi.org"
+            - "files.pythonhosted.org"
+      ports:
+        - protocol: TCP
+          port: 443

@@ -215,24 +215,24 @@ kubectl port-forward svc/argocd-server 8080:443 -n argocd
 
 ## Configuration Options
 
-| Variable                      | Description                               | Default         |
-|-------------------------------|-------------------------------------------|-----------------|
-| `name`                        | Cluster naming prefix                     | `aioeks-agents` |
-| `region`                      | AWS region                                | `us-west-2`     |
-| `eks_cluster_version`         | EKS version                               | `1.34`          |
-| `acm_certificate_domain`      | Domain for TLS                            | `""` (required) |
-| `allowed_inbound_cidrs`       | CIDR ranges allowed through load balancer | `0.0.0.0/0`     |
-| `enable_langfuse`             | Deploy Langfuse                           | `true`          |
-| `enable_gitlab`               | Deploy GitLab                             | `true`          |
-| `enable_milvus`               | Deploy Milvus                             | `true`          |
-| `enable_mcp_gateway_registry` | Deploy MCP Gateway                        | `true`          |
-| `enable_external_dns`         | Enable DNS management                     | `true`          |
-| `max_user_namespaces`         | For Docker builds                         | `16384`         |
+| Variable                      | Description                               | Default           |
+|-------------------------------|-------------------------------------------|-------------------|
+| `name`                        | Cluster naming prefix                     | `aioeks-agents`   |
+| `region`                      | AWS region                                | `us-west-2`       |
+| `eks_cluster_version`         | EKS version                               | `1.34`            |
+| `acm_certificate_domain`      | Domain for TLS                            | `""` (required)   |
+| `allowed_inbound_cidrs`       | CIDR ranges allowed through load balancer | `203.0.113.10/32` |
+| `enable_langfuse`             | Deploy Langfuse                           | `true`            |
+| `enable_gitlab`               | Deploy GitLab                             | `true`            |
+| `enable_milvus`               | Deploy Milvus                             | `true`            |
+| `enable_mcp_gateway_registry` | Deploy MCP Gateway                        | `true`            |
+| `enable_external_dns`         | Enable DNS management                     | `true`            |
+| `max_user_namespaces`         | For Docker builds                         | `16384`           |
 
 ### Restricting Inbound Access
 
 The `allowed_inbound_cidrs` variable controls which IP ranges can access services through the load balancer. By default,
-it allows all traffic (`0.0.0.0/0`).
+it allows all traffic (`203.0.113.10/32`).
 
 **For production deployments**, restrict this to your organization's IP ranges:
 

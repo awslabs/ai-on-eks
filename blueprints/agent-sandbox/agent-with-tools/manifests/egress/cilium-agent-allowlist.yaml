@@ -1,0 +1,66 @@
+# Egress allowlist for the agent-orchestrator pod (Cilium backend).
+#
+# The agent needs Bedrock + STS (model calls), PyPI (it pip-installs its
+# own requirements at startup), the Kubernetes API (the sandbox SDK
+# manages SandboxClaims), and the sandboxd ports on sandbox pods.
+#
+# install.sh renders __REGION__ with the configured AWS region.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: agent-orchestrator-allowlist
+  namespace: agent-sandboxes
+  labels:
+    agent-sandbox/tier: app
+    agent-sandbox/role: agent-with-tools
+spec:
+  description: "Egress allowlist for the agent-orchestrator — Bedrock, STS, PyPI, Kubernetes API, sandboxd."
+  endpointSelector:
+    matchLabels:
+      egress-tier: agent
+  egress:
+    # DNS resolution, limited to the names below
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+          rules:
+            dns:
+              - matchName: "bedrock-runtime.__REGION__.amazonaws.com"
+              - matchName: "sts.__REGION__.amazonaws.com"
+              - matchName: "pypi.org"
+              - matchName: "files.pythonhosted.org"
+    # Bedrock runtime + regional STS (IRSA) in the configured region,
+    # and PyPI (agent requirements)
+    - toFQDNs:
+        - matchName: "bedrock-runtime.__REGION__.amazonaws.com"
+        - matchName: "sts.__REGION__.amazonaws.com"
+        - matchName: "pypi.org"
+        - matchName: "files.pythonhosted.org"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    # Kubernetes API server (the sandbox SDK manages SandboxClaims)
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+    # sandboxd on sandbox-python pods (REST :8080, gRPC :9090)
+    - toEndpoints:
+        - matchLabels:
+            agent-sandbox/role: python
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+            - port: "9090"
+              protocol: TCP
